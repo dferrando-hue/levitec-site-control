@@ -264,9 +264,6 @@ const el = {
   deliveryDateInput: $('deliveryDateInput'),
   deliveryChangeReason: $('deliveryChangeReason'),
   saveDeliveryDateBtn: $('saveDeliveryDateBtn'),
-  deliveryReceiptStatus: $('deliveryReceiptStatus'),
-  deliveryReceiptNotes: $('deliveryReceiptNotes'),
-  confirmDeliveryReceiptBtn: $('confirmDeliveryReceiptBtn'),
   deliveryCommentsStatus: $('deliveryCommentsStatus'),
   deliveryCommentsList: $('deliveryCommentsList'),
   deliveryNewComment: $('deliveryNewComment'),
@@ -807,10 +804,6 @@ window.addEventListener('message', event => {
       break;
 
     case 'error':
-      if(state.warehouseReceiptConsultPending && /warehouse|la acción solicitada no existe/i.test(msg.payload?.message||'')){
-        handleWarehouseOrderProgress({ok:false,message:msg.payload?.message});
-        break;
-      }
       if (!el.loginView.classList.contains('hidden')) {
         setStatus(el.loginStatus, msg.payload?.message || 'Error de servidor.', 'error');
       }
@@ -1036,9 +1029,8 @@ function renderGlobalPurchaseSearchResults(query) {
         : ''}
 
       <div class="global-search-result-actions">
-        <button class="btn btn-secondary btn-sm global-open-project-btn" type="button">
-          Abrir ${esc(req.projectId)}
-        </button>
+        ${state.bootstrap.modules?.purchases ? '<button class="btn btn-secondary btn-sm global-open-project-btn" type="button">Abrir en Pedidos</button>' : ''}
+        ${state.bootstrap.modules?.deliveries && req.status!=='CANCELADO' ? '<button class="btn btn-secondary btn-sm global-open-delivery-btn" type="button">Abrir en Deliveries</button>' : ''}
       </div>
     `;
 
@@ -1057,6 +1049,12 @@ function renderGlobalPurchaseSearchResults(query) {
         }
       });
 
+    card.querySelector('.global-open-delivery-btn')?.addEventListener('click',()=>{
+      const project=(state.bootstrap.projects||[]).find(p=>p.id===req.projectId);
+      if(!project)return;
+      openProject(project);
+      openDeliveries(req.requestId);
+    });
     list.appendChild(card);
   });
 }
@@ -3369,27 +3367,53 @@ function handlePurchaseMutation(payload) {
 
 
 /* DELIVERIES */
-function openDeliveries() {
-  if (!state.currentProject) return;
+let deliveryListQuery, deliveryProgressQuery;
+const deliveryProgress={phase:'idle',orders:new Map()};
 
+function openDeliveries(requestId='') {
+  if (!state.currentProject) return;
+  finishDeliveryProgress_();
+  deliveryProgress.phase='idle';
+  deliveryProgress.orders.clear();
   el.deliveriesProjectSubtitle.textContent =
     `${state.currentProject.name || state.currentProject.id} · ${state.currentProject.campus || ''}`;
 
   state.deliveryFilter = 'ALL';
+  $('deliverySearch').value='';
+  document.querySelectorAll('.delivery-filter').forEach(b=>b.classList.toggle('active',b.dataset.filter==='ALL'));
   state.planningCalendarFilter = 'ALL';
   document.querySelectorAll('[data-planning-filter]').forEach(b => b.classList.toggle('active', b.dataset.planningFilter === 'ALL'));
   state.deliveryCalendarDate = new Date();
-
+  state.deliveries=[];
+  state.constructionMilestones=[];
+  state.subcontractWorks=[];
+  el.deliveryList.replaceChildren();
+  el.deliveryCalendar.replaceChildren();
+  el.constructionMilestoneList.replaceChildren();
+  el.subcontractList.replaceChildren();
+  renderDeliverySummary();
+  $('deliveryWarehouseStatus').textContent='';
   show(el.deliveriesView);
-  loadReceiptDestinationsRC13(state.currentProject?.id);
   setStatus(el.deliveryStatus, 'Cargando entregas…');
+  requestDeliveryList_(typeof requestId==='string'?requestId:'');
+}
 
-  postToBackend('deliveryList', {projectId: state.currentProject.id});
+function requestDeliveryList_(requestId=''){
+  deliveryListQuery={id:crypto.randomUUID(),projectId:state.currentProject.id,requestId};
+  postToBackend('deliveryList',{projectId:deliveryListQuery.projectId,queryId:deliveryListQuery.id});
+}
+
+function deliveriesVisible_(){
+  return !el.deliveriesView.classList.contains('hidden');
 }
 
 function handleDeliveryList(payload) {
-  if (!payload?.ok) {
-    setStatus(el.deliveryStatus, payload?.message || 'No se han podido cargar las entregas.', 'error');
+  const query=deliveryListQuery;
+  if(!query || !deliveriesVisible_() || payload?.queryId!==query.id ||
+      payload.projectId!==query.projectId || state.currentProject?.id!==query.projectId) return;
+  deliveryListQuery=null;
+  if (!payload.ok) {
+    setStatus(el.deliveryStatus, payload.message || 'No se han podido cargar las entregas.', 'error');
     return;
   }
 
@@ -3398,12 +3422,13 @@ function handleDeliveryList(payload) {
   state.subcontractWorks = Array.isArray(payload.subcontractWorks) ? payload.subcontractWorks : [];
   renderSubcontractList();
   clearStatus(el.deliveryStatus);
-  renderDeliverySummary();
+  if(!loadDeliveryProgress_())renderDeliveryReceipts_();
   renderConstructionMilestones();
-  renderDeliveryCalendar();
-  renderDeliveryList();
-  // La consulta remota se inicia únicamente con el botón del pedido.
-  state.warehouseOrderProgress = {};
+  if(query.requestId){
+    const item=state.deliveries.find(row=>row.requestId===query.requestId);
+    if(item)openDeliveryModal(item);
+    else setStatus(el.deliveryStatus,'Este pedido no está disponible en Deliveries.','error');
+  }
 }
 
 function todayIso() {
@@ -3411,16 +3436,37 @@ function todayIso() {
   return [d.getFullYear(), String(d.getMonth()+1).padStart(2,'0'), String(d.getDate()).padStart(2,'0')].join('-');
 }
 
+function deliveryReceipt_(item){
+  if(item.purchaseStatus!=='CONFIRMADO_PROVEEDOR' || deliveryProgress.phase!=='ready')return '';
+  const status=deliveryProgress.orders.get(item.requestId)?.receiptStatus;
+  return ['PENDIENTE','PARCIAL','COMPLETA'].includes(status)?status:'';
+}
+
 function isDeliveryReceived(item) {
-  return ['COMPLETA','PARCIAL'].includes(item.receiptStatus);
+  return deliveryReceipt_(item)==='COMPLETA';
+}
+
+function hasDeliveryPending_(item){
+  return ['PENDIENTE','PARCIAL'].includes(deliveryReceipt_(item));
 }
 
 function isDeliveryLate(item) {
-  return !isDeliveryReceived(item) && item.expectedDeliveryDate && item.expectedDeliveryDate < todayIso();
+  return hasDeliveryPending_(item) && !!item.expectedDeliveryDate && item.expectedDeliveryDate < todayIso();
 }
 
 function isDeliveryUpcoming(item) {
-  return !isDeliveryReceived(item) && item.expectedDeliveryDate && item.expectedDeliveryDate >= todayIso();
+  return hasDeliveryPending_(item) && !!item.expectedDeliveryDate && item.expectedDeliveryDate >= todayIso();
+}
+
+function deliverySearchMatches_(item,query){
+  if(!query)return true;
+  const material=Array.isArray(item.materials)?item.materials.flatMap(m=>[m.reference,m.description]):[];
+  const haystack=normalizeDeliverySearch_([item.requestId,item.poNumber,item.supplier,item.destination,item.family,...material].join(' '));
+  return query.split(/\s+/).every(word=>haystack.includes(word));
+}
+
+function normalizeDeliverySearch_(value){
+  return String(value).normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().trim();
 }
 
 function renderDeliverySummary() {
@@ -3542,7 +3588,11 @@ function renderDeliveryCalendar() {
 }
 
 function renderDeliveryList() {
+  const query=normalizeDeliverySearch_($('deliverySearch').value);
   const rows = state.deliveries.filter(item => {
+    if (!deliverySearchMatches_(item,query)) return false;
+    if (state.deliveryFilter === 'PENDING') return hasDeliveryPending_(item);
+    if (state.deliveryFilter === 'PARTIAL') return deliveryReceipt_(item)==='PARCIAL';
     if (state.deliveryFilter === 'UPCOMING') return isDeliveryUpcoming(item);
     if (state.deliveryFilter === 'LATE') return isDeliveryLate(item);
     if (state.deliveryFilter === 'RECEIVED') return isDeliveryReceived(item);
@@ -3579,9 +3629,7 @@ function renderDeliveryList() {
 }
 
 function openDeliveryModal(item) {
-  finishWarehouseReceiptConsult_();
   state.selectedDelivery = item;
-  loadReceiptDestinationsRC13(item.projectId);
 
   el.deliveryModalTitle.textContent = item.requestId || 'Entrega';
   el.deliveryModalMeta.textContent = [item.projectId,item.expectedDeliveryDate].filter(Boolean).join(' · ');
@@ -3597,8 +3645,6 @@ function openDeliveryModal(item) {
 
   el.deliveryDateInput.value = item.expectedDeliveryDate || '';
   el.deliveryChangeReason.value = '';
-  el.deliveryReceiptStatus.value = item.receiptStatus === 'PARCIAL' ? 'PARCIAL' : 'COMPLETA';
-  el.deliveryReceiptNotes.value = item.receiptNotes || '';
 
   const materials = Array.isArray(item.materials) ? item.materials : [];
   el.deliveryMaterials.innerHTML = materials.length ? `
@@ -3617,8 +3663,7 @@ function openDeliveryModal(item) {
   el.deliveryCommentsStatus.textContent = 'Cargando historial…';
   el.deliveryModal.classList.remove('hidden');
   postToBackend('deliveryCommentsList', {requestId:item.requestId});
-  const receiptPreview = document.getElementById('warehouseReceiptPreviewContent');
-  if(receiptPreview) receiptPreview.textContent='Pulsa «Consultar recepciones» para ver el pendiente real.';
+  renderSelectedDeliveryReceipt_();
 }
 
 
@@ -3654,34 +3699,57 @@ function handleWarehouseReceiptContext(payload){
   }
   target.replaceChildren(summary);
 }
-let warehouseReceiptTimer=null;
-function finishWarehouseReceiptConsult_(){
-  clearTimeout(warehouseReceiptTimer);warehouseReceiptTimer=null;
-  state.warehouseReceiptConsultPending=null;
-  state.warehouseReceiptConsultProject=null;
-  const button=document.getElementById('warehouseReceiptCheckBtn');
-  if(button){button.disabled=false;button.textContent='Consultar cantidades recibidas';}
+function finishDeliveryProgress_(){
+  if(!deliveryProgressQuery)return;
+  clearTimeout(deliveryProgressQuery.timer);
+  deliveryProgressQuery.frame.remove();
+  deliveryProgressQuery.form.remove();
+  deliveryProgressQuery=null;
+  $('warehouseReceiptCheckBtn').disabled=false;
 }
-function consultWarehouseReceiptsFromDelivery(){
+
+function loadDeliveryProgress_(){
+  if(!deliveriesVisible_() || deliveryProgressQuery || !state.currentProject ||
+      !state.deliveries.some(item=>item.purchaseStatus==='CONFIRMADO_PROVEEDOR') || checkSessionExpiry_())return;
+  const projectId=state.currentProject.id;
+  const queryId=crypto.randomUUID();
+  const frame=document.createElement('iframe');
+  frame.hidden=true;
+  frame.name='delivery-progress-'+queryId;
+  const form=el.backendForm.cloneNode(true);
+  form.removeAttribute('id');
+  form.target=frame.name;
+  form.elements.namedItem('action').value='warehouseOrderProgress';
+  form.elements.namedItem('credential').value=state.credential||'';
+  form.elements.namedItem('payload').value=JSON.stringify({projectId,queryId});
+  form.querySelectorAll('[id]').forEach(node=>node.removeAttribute('id'));
+  const timer=setTimeout(()=>handleWarehouseOrderProgress({projectId,queryId,ok:false,message:'Warehouse no respondió a tiempo.'}),30000);
+  deliveryProgressQuery={projectId,queryId,frame,form,timer};
+  deliveryProgress.phase='loading';
+  $('warehouseReceiptCheckBtn').disabled=true;
+  $('deliveryWarehouseStatus').textContent='Consultando estado de recepción…';
+  document.body.append(frame,form);
+  try{form.submit();}
+  catch(e){handleWarehouseOrderProgress({projectId,queryId,ok:false,message:e.message});}
+  renderDeliveryReceipts_();
+  return true;
+}
+
+function renderDeliveryReceipts_(){
+  renderDeliverySummary();
+  renderDeliveryCalendar();
+  renderDeliveryList();
+  renderSelectedDeliveryReceipt_();
+}
+
+function renderSelectedDeliveryReceipt_(){
   const item=state.selectedDelivery;
-  if(!item||state.warehouseReceiptConsultPending)return;
-  const target=document.getElementById('warehouseReceiptPreviewContent');
-  if(checkSessionExpiry_()){
-    if(target)target.textContent='La sesión ha caducado. Inicia sesión para consultar Warehouse.';
-    return;
-  }
-  if(!item.projectId){if(target)target.textContent='El pedido no tiene proyecto asociado.';return;}
-  if(target)target.textContent='Consultando Warehouse… Puede tardar hasta 30 segundos.';
-  state.warehouseReceiptConsultPending=item.requestId;
-  state.warehouseReceiptConsultProject=item.projectId;
-  const button=document.getElementById('warehouseReceiptCheckBtn');
-  if(button){button.disabled=true;button.textContent='Consultando…';}
-  warehouseReceiptTimer=setTimeout(()=>{
-    const selected=state.selectedDelivery?.requestId===item.requestId;
-    finishWarehouseReceiptConsult_();
-    if(selected&&target)target.textContent='Warehouse no ha respondido en 30 segundos. El estado no se ha comprobado. Puedes abrir Warehouse o volver a consultar.';
-  },30000);
-  postToBackend('warehouseOrderProgress',{projectId:item.projectId});
+  if(!item || item.projectId!==state.currentProject?.id)return;
+  const target=$('warehouseReceiptPreviewContent');
+  $('warehouseOpenReceiptBtn').disabled=item.purchaseStatus!=='CONFIRMADO_PROVEEDOR';
+  const order=deliveryReceipt_(item)?deliveryProgress.orders.get(item.requestId):null;
+  if(order)handleWarehouseReceiptContext({ok:true,requestId:item.requestId,found:true,order});
+  else target.textContent=warehouseDeliveryProgressText_(item);
 }
 
 function dateToUtcDays_(iso) {
@@ -3744,7 +3812,7 @@ function renderConstructionMilestones() {
     const linked = state.deliveries.filter(d => (d.milestoneIds || [d.milestoneId]).includes(milestone.milestoneId));
     const late = linked.filter(d => {
       const delta = deliveryMilestoneDelta_(d.expectedDeliveryDate, milestone.date);
-      return delta !== null && delta < 0 && !isDeliveryReceived(d);
+      return delta !== null && delta < 0 && hasDeliveryPending_(d);
     }).length;
 
     const card = document.createElement('button');
@@ -3784,7 +3852,7 @@ function openMilestoneDetail(milestone) {
   const linked = state.deliveries.filter(d => (d.milestoneIds || [d.milestoneId]).includes(milestone.milestoneId));
   const workLinked = state.subcontractWorks.filter(w => (w.milestoneIds || []).includes(milestone.milestoneId));
   const received = linked.filter(isDeliveryReceived).length;
-  const risk = linked.filter(d => { const delta = deliveryMilestoneDelta_(d.expectedDeliveryDate,milestone.date); return !isDeliveryReceived(d) && delta !== null && delta < 0; }).length;
+  const risk = linked.filter(d => { const delta = deliveryMilestoneDelta_(d.expectedDeliveryDate,milestone.date); return hasDeliveryPending_(d) && delta !== null && delta < 0; }).length;
   el.milestoneDetailSummary.innerHTML = `
     <div><strong>${linked.length}</strong><span>Asociadas</span></div>
     <div><strong>${received}</strong><span>Recibidas / parciales</span></div>
@@ -3797,9 +3865,9 @@ function openMilestoneDetail(milestone) {
     linked.slice().sort((a,b) => (a.expectedDeliveryDate||'').localeCompare(b.expectedDeliveryDate||'')).forEach(d => {
       const row = document.createElement('div');
       row.className = 'milestone-detail-row';
-      const status = isDeliveryReceived(d) ? 'Recibida / parcial' : isDeliveryLate(d) ? 'Atrasada' : 'Pendiente';
+      const status = warehouseDeliveryProgressText_(d);
       const delta = deliveryMilestoneDelta_(d.expectedDeliveryDate,milestone.date);
-      const warning = delta!==null && delta<0 && !isDeliveryReceived(d);
+      const warning = delta!==null && delta<0 && hasDeliveryPending_(d);
       row.innerHTML = `<div><strong>${esc(d.supplier||'Proveedor')}</strong><span>${esc(d.poNumber||d.requestId)} · ${esc(d.family||'—')}</span></div>
         <div><strong>${esc(d.expectedDeliveryDate||'Sin fecha')}</strong><span class="${warning?'milestone-risk':''}">${esc(status)} · ${esc((()=>{const n=deliveryMilestoneDelta_(d.expectedDeliveryDate,milestone.date);return n===null?'Sin margen':n<0?Math.abs(n)+' días después del hito':n===0?'Mismo día del hito':n+' días antes del hito';})())}</span></div>
         <button class="btn btn-secondary btn-sm" type="button">Abrir pedido</button>`;
@@ -3945,7 +4013,6 @@ function deleteConstructionMilestone() {
 }
 
 function closeDeliveryModal() {
-  finishWarehouseReceiptConsult_();
   el.deliveryModal.classList.add('hidden');
   state.selectedDelivery = null;
   setDeliverySubmitting(false);
@@ -3956,7 +4023,6 @@ function setDeliverySubmitting(value) {
   state.deliverySubmitting = value;
   el.saveDeliveryDateBtn.disabled = value;
   el.saveDeliveryMilestoneBtn.disabled = value;
-  el.confirmDeliveryReceiptBtn.disabled = value;
 }
 
 function saveDeliveryDate() {
@@ -3982,25 +4048,6 @@ function saveDeliveryDate() {
   });
 }
 
-function confirmDeliveryReceipt() {
-  if (!state.selectedDelivery || state.deliverySubmitting) return;
-
-  const receiptStatus = el.deliveryReceiptStatus.value;
-  const notes = el.deliveryReceiptNotes.value.trim();
-
-  if (receiptStatus === 'PARCIAL' && !notes) {
-    setStatus(el.deliveryStatus,'En una recepción parcial indica qué material queda pendiente.','error');
-    return;
-  }
-
-  setDeliverySubmitting(true);
-  postToBackend('deliveryConfirmReceipt',{
-    requestId:state.selectedDelivery.requestId,
-    receiptStatus:receiptStatus,
-    notes:notes
-  });
-}
-
 function handleDeliveryMutation(payload) {
   setDeliverySubmitting(false);
 
@@ -4013,7 +4060,7 @@ function handleDeliveryMutation(payload) {
   if (!el.subcontractModal.classList.contains('hidden')) closeSubcontractModal();
   if (!el.constructionMilestoneModal.classList.contains('hidden')) closeConstructionMilestoneModal();
   setStatus(el.deliveryStatus,payload.message || 'Planificación actualizada.','success');
-  postToBackend('deliveryList',{projectId:state.currentProject.id});
+  requestDeliveryList_();
 }
 
 
@@ -4796,7 +4843,9 @@ el.deleteConstructionMilestoneBtn.addEventListener('click', deleteConstructionMi
 
 el.closeDeliveryModalBtn.addEventListener('click', closeDeliveryModal);
 el.deliveryModal.querySelector('.modal-backdrop').addEventListener('click', closeDeliveryModal);
-document.getElementById('warehouseReceiptCheckBtn').addEventListener('click', consultWarehouseReceiptsFromDelivery);
+$('warehouseReceiptCheckBtn').addEventListener('click', loadDeliveryProgress_);
+$('deliverySearch').addEventListener('input',renderDeliveryList);
+window.addEventListener('focus',loadDeliveryProgress_);
 const WAREHOUSE_RECEIPT_URL = 'https://davidferrandoescart.github.io/levitec-almacen-obra/';
 function receiptDialogRC11(){
   let d=document.getElementById('receiptDestinationRC11');if(d)return d;
@@ -4882,7 +4931,7 @@ function renderReceiptDestinationRC11(){
   receiptZonesRC11(previous===select.value?zone:'');
 }
 function openDeliveryReceiptInWarehouse(){
-  const item=state.selectedDelivery;if(!item?.requestId||!item.projectId||checkSessionExpiry_())return;
+  const item=state.selectedDelivery;if(!item?.requestId||!item.projectId||item.purchaseStatus!=='CONFIRMADO_PROVEEDOR'||checkSessionExpiry_())return;
   const d=receiptDialogRC11();d.dataset.orderId=item.requestId;
   state.receiptDestinations=receiptDestinationCachedRC13(item.projectId);
   document.getElementById('receiptWarehouseRC11').replaceChildren(new Option('Cargando almacenes…',''));
@@ -4898,7 +4947,6 @@ document.getElementById('warehouseOpenReceiptBtn').addEventListener('click',open
 el.deliveryMilestoneSelect.addEventListener('change', updateDeliveryMilestoneOffset);
 el.saveDeliveryMilestoneBtn.addEventListener('click', saveDeliveryMilestone);
 el.saveDeliveryDateBtn.addEventListener('click', saveDeliveryDate);
-el.confirmDeliveryReceiptBtn.addEventListener('click', confirmDeliveryReceipt);
 el.saveDeliveryCommentBtn.addEventListener('click', saveDeliveryComment);
 
 
@@ -5355,48 +5403,44 @@ document.getElementById('mechDrawingBackdrop').addEventListener('click',closeDra
 document.getElementById('mechDrawingForm').addEventListener('submit',submitDrawing);
 function warehouseDeliveryProgressText_(item){
   if(item.purchaseStatus!=='CONFIRMADO_PROVEEDOR')return 'Pendiente de confirmación';
-  const order=state.warehouseOrderProgress?.[item.requestId];
-  if(!order)return 'Warehouse: estado sin consultar';
-  const lines=order.lines||[];
-  const pending=lines.filter(l=>Number(l.pending)>0).length;
-  return order.receiptStatus==='COMPLETA'?'Warehouse: recibido completo':
-    order.receiptStatus==='PARCIAL'?'Warehouse: parcial · '+pending+' líneas pendientes':
-    'Warehouse: pendiente · '+pending+' líneas';
-}
-function handleWarehouseOrderProgress(payload){
-  const consulted=state.warehouseReceiptConsultPending;
-  const project=state.warehouseReceiptConsultProject;
-  if(!consulted)return;
-  if(payload?.projectId&&payload.projectId!==project)return;
-  finishWarehouseReceiptConsult_();
-  if(project!==state.currentProject?.id)return;
-  if(!payload?.ok){
-    if(state.selectedDelivery?.requestId===consulted){
-      const target=document.getElementById('warehouseReceiptPreviewContent');
-      if(target)target.textContent='No se puede consultar Warehouse: '+(payload?.message||'Error de comunicación');
-    }
-    return;
-  }
-  if(!Array.isArray(payload.orders)){
-    handleWarehouseReceiptContext({ok:false,message:'Warehouse devolvió una respuesta sin lista de pedidos.'});return;
-  }
-  state.warehouseOrderProgress=Object.fromEntries(payload.orders.map(o=>[o.requestId,o]));
-  if(state.selectedDelivery?.requestId===consulted){
-    const order=state.warehouseOrderProgress[consulted];
-    handleWarehouseReceiptContext({ok:true,requestId:consulted,found:!!order,order:order||null,
-      message:'La consulta no devolvió este pedido. Comprueba el proyecto y la sincronización en Warehouse.'});
-  }
-  renderDeliveryList();
+  if(deliveryProgress.phase==='loading')return 'Consultando estado de recepción…';
+  const status=deliveryReceipt_(item);
+  if(!status)return 'Estado de recepción no disponible';
+  const order=deliveryProgress.orders.get(item.requestId);
+  const pending=Array.isArray(order.lines)?order.lines.filter(line=>Number(line.pending)>0).length:0;
+  if(status==='COMPLETA')return 'Recibido completo';
+  if(status==='PARCIAL')return 'Recibido parcialmente · '+pending+' líneas pendientes';
+  return 'Pendiente de recepción · '+pending+' líneas';
 }
 
+function handleWarehouseOrderProgress(payload){
+  const query=deliveryProgressQuery;
+  if(!query || payload?.queryId!==query.queryId || payload.projectId!==query.projectId)return;
+  finishDeliveryProgress_();
+  if(!deliveriesVisible_() || state.currentProject?.id!==query.projectId)return;
+  const ok=payload.ok && Array.isArray(payload.orders);
+  deliveryProgress.phase=ok?'ready':'unavailable';
+  deliveryProgress.orders=new Map(ok?payload.orders.map(order=>[order.requestId,order]):[]);
+  $('deliveryWarehouseStatus').textContent=ok?'':'Estado de recepción no disponible. '+(payload.message||'Vuelve a consultar desde el pedido.');
+  renderDeliveryReceipts_();
+  renderConstructionMilestones();
+}
+
+let warehouseStatusTimeout;
 function handleWarehouseSyncConfirmedOrders(payload){
+  clearTimeout(warehouseStatusTimeout);
+  if(payload?.projectId && payload.projectId!==state.currentProject?.id){
+    const button=$('warehouseSyncOrdersBtn');
+    if(button) button.disabled=false;
+    return;
+  }
   const btn=$('warehouseSyncOrdersBtn'),info=$('warehouseSyncOrdersInfo');
   if(btn)btn.disabled=false;
   if(!info)return;
-  if(!payload?.ok){info.textContent='Error de sincronización: '+(payload?.message||'Error');return;}
+  if(!payload?.ok){info.textContent='Error al consultar la sincronización: '+(payload?.message||'Error');return;}
   info.textContent=payload.message+' '+(payload.failed?'Revisa las incidencias en el resumen que aparece a continuación.':'');
   if(payload.failed){
-    const errors=(payload.results||[]).filter(r=>r.ok===false).map(r=>r.requestId+': '+r.error).slice(0,12);
+    const errors=(payload.results||[]).filter(r=>r.error).map(r=>r.requestId+' ['+r.status+'] '+r.error).slice(0,12);
     info.textContent+=' '+errors.join(' | ');
   }
   // Sin consulta remota automática después de sincronizar.
@@ -5406,7 +5450,12 @@ $('warehouseSyncOrdersBtn')?.addEventListener('click',()=>{
   const btn=$('warehouseSyncOrdersBtn');
   if(btn.disabled)return;
   btn.disabled=true;
-  $('warehouseSyncOrdersInfo').textContent='Sincronizando pedidos confirmados…';
+  const info=$('warehouseSyncOrdersInfo');
+  info.textContent='Consultando el estado de los pedidos…';
+  warehouseStatusTimeout=setTimeout(()=>{
+    btn.disabled=false;
+    info.textContent='La consulta tardó demasiado. Puedes volver a consultar el estado.';
+  },15000);
   postToBackend('warehouseSyncConfirmedOrders',{projectId:state.currentProject.id});
 });
 })();
