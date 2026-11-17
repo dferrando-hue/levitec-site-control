@@ -769,10 +769,11 @@
       </label>
 
       <label class="purchase-quote-upload">
-        <span>Adjuntar oferta PDF <small>(opcional)</small></span>
-        <input id="purchaseQuotePdf" type="file" accept="application/pdf,.pdf">
+        <span>Adjuntar archivos <small>(opcional, hasta 10)</small></span>
+        <input id="purchaseQuotePdf" type="file" multiple accept=".pdf,.jpg,.jpeg,.png,.webp,.doc,.docx,.xls,.xlsx,.csv,.txt,application/pdf,image/jpeg,image/png,image/webp">
+        <small id="purchaseFilesSummary" aria-live="polite">Ningún archivo seleccionado.</small>
         <small class="purchase-quote-help">
-          Se enviará al administrativo junto con la solicitud. No se guardará en Site Control ni en Drive.
+          Se enviarán con la solicitud. Máximo 8 MB por archivo y 15 MB en total. No se guardan en Site Control ni en Drive.
         </small>
       </label>
 
@@ -1520,6 +1521,6 @@ window.LEVITEC_CONFIG = {
  <div class="submittal-form-section"><h3>Historial del plano</h3><div id="mechDrawingHistory" class="mech-history"></div></div>
  <div id="mechDrawingFormStatus" class="status hidden"></div><div class="modal-actions mechanical-modal-actions"><button id="mechDrawingCancel" type="button" class="btn btn-secondary">Cancelar</button><button id="mechDrawingSave" type="submit" class="btn btn-primary">Guardar plano</button></div>
  </form></div></div>
-<script src="app.js?v=warehouse-deliveries-20261108.2"></script>
+<script src="app.js?v=purchase-multifile-20261117"></script>
 </body>
 </html>

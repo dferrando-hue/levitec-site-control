@@ -26,6 +26,7 @@ const state = {
   purchaseSubmitting: false,
   pendingPurchaseQuotePdf: null,
   pendingPurchaseQuoteFile: null,
+  pendingPurchaseFiles: [],
   pendingPurchaseNotification: null,
   purchaseNotice: null,
   workflowRequest: null,
@@ -3078,6 +3079,7 @@ function openPurchaseModal(sourceRequest=null) {
   }
 
   el.purchaseForm.reset();
+  renderPurchaseFiles_();
   clearStatus(el.purchaseModalStatus);
   el.materialsRows.innerHTML = '';
   el.purchaseClientRequestId.value = newClientRequestId();
@@ -3184,52 +3186,71 @@ function collectMaterials() {
 }
 
 el.purchaseStatusFilter.addEventListener('change', renderPurchases);
-document.getElementById('purchaseRetryEmail')?.addEventListener('click', async () => {
-  if (!state.pendingPurchaseNotification) return;
-  try {
-    if (!state.pendingPurchaseNotification.quotePdf && state.pendingPurchaseQuoteFile) {
-      state.pendingPurchaseNotification.quotePdf =
-        await getPurchaseQuotePdfPayload(state.pendingPurchaseQuoteFile);
-    }
-  } catch (error) {
-    setStatus(el.purchaseStatus, error?.message || 'Error al preparar PDF.', 'error');
-    return;
+// Adjuntos múltiples: la validación se repite en el backend antes de enviar el correo.
+const PURCHASE_FILE_TYPES = {
+  pdf:'application/pdf', jpg:'image/jpeg', jpeg:'image/jpeg', png:'image/png',
+  webp:'image/webp', doc:'application/msword',
+  docx:'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  xls:'application/vnd.ms-excel',
+  xlsx:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  csv:'text/csv', txt:'text/plain'
+};
+const PURCHASE_MAX_FILES = 10;
+const PURCHASE_MAX_FILE_BYTES = 8 * 1024 * 1024;
+const PURCHASE_MAX_TOTAL_BYTES = 15 * 1024 * 1024;
+function purchaseSelectedFiles_() {
+  return Array.from(el.purchaseQuotePdf?.files || []);
+}
+function validatePurchaseFiles_(files) {
+  if (files.length > PURCHASE_MAX_FILES) throw new Error('Máximo 10 archivos por solicitud.');
+  let total=0;
+  for(const file of files) {
+    const extension=(file.name.split('.').pop()||'').toLowerCase();
+    if(!Object.prototype.hasOwnProperty.call(PURCHASE_FILE_TYPES,extension))
+      throw new Error('Formato no admitido: '+file.name);
+    if(file.size > PURCHASE_MAX_FILE_BYTES)
+      throw new Error('El archivo '+file.name+' supera 8 MB.');
+    total+=file.size;
   }
-  document.getElementById('purchaseRetryEmail').classList.add('hidden');
-  state.purchaseNotice = 'Reintentando notificación a Administración…';
-  setStatus(el.purchaseStatus, state.purchaseNotice);
-  postToBackend('purchaseNotify', state.pendingPurchaseNotification);
-});
-
-async function getPurchaseQuotePdfPayload(fileOverride) {
-  const file = fileOverride || (el.purchaseQuotePdf && el.purchaseQuotePdf.files
-    ? el.purchaseQuotePdf.files[0]
-    : null);
-
-  if (!file) return null;
-
-  if (file.type && file.type !== 'application/pdf') {
-    throw new Error('La oferta adjunta debe ser un archivo PDF.');
-  }
-
-  const maxBytes = 8 * 1024 * 1024;
-  if (file.size > maxBytes) {
-    throw new Error('La oferta PDF supera 8 MB. Reduce el archivo antes de adjuntarlo.');
-  }
-
-  const dataUrl = await new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(reader.result);
-    reader.onerror = () => reject(new Error('No se ha podido leer la oferta PDF.'));
+  if(total > PURCHASE_MAX_TOTAL_BYTES)
+    throw new Error('Los adjuntos superan 15 MB en total. Reduce su tamaño.');
+}
+function renderPurchaseFiles_() {
+  const target=document.getElementById('purchaseFilesSummary');
+  if(!target)return;
+  const files=purchaseSelectedFiles_();
+  target.textContent=files.length ? files.map(f=>f.name+' ('+(f.size/1048576).toFixed(2)+' MB)').join(' · ') : 'Ningún archivo seleccionado.';
+}
+async function purchaseFilePayload_(file) {
+  const extension=(file.name.split('.').pop()||'').toLowerCase();
+  const dataUrl=await new Promise((resolve,reject)=>{
+    const reader=new FileReader();
+    reader.onload=()=>resolve(reader.result);
+    reader.onerror=()=>reject(new Error('No se pudo leer '+file.name));
     reader.readAsDataURL(file);
   });
-
-  return {
-    name: file.name || 'oferta.pdf',
-    mimeType: 'application/pdf',
-    base64: String(dataUrl || '').split(',')[1] || ''
-  };
+  return {name:file.name,mimeType:PURCHASE_FILE_TYPES[extension],base64:String(dataUrl).split(',')[1]||''};
 }
+async function purchaseFilesPayload_(files) {
+  validatePurchaseFiles_(files);
+  const output=[];
+  for(const file of files) output.push(await purchaseFilePayload_(file));
+  return output;
+}
+el.purchaseQuotePdf?.addEventListener('change',renderPurchaseFiles_);
+document.getElementById('purchaseRetryEmail')?.addEventListener('click', async () => {
+  if(!state.pendingPurchaseNotification)return;
+  try {
+    if(!state.pendingPurchaseNotification.attachments)
+      state.pendingPurchaseNotification.attachments=await purchaseFilesPayload_(state.pendingPurchaseFiles);
+  } catch(error) {
+    setStatus(el.purchaseStatus,error?.message||'No se pudieron preparar los adjuntos.','error');return;
+  }
+  document.getElementById('purchaseRetryEmail').classList.add('hidden');
+  state.purchaseNotice='Reintentando notificación a Administración…';
+  setStatus(el.purchaseStatus,state.purchaseNotice);
+  postToBackend('purchaseNotify',state.pendingPurchaseNotification);
+});
 
 el.purchaseForm.addEventListener('submit', async event => {
   event.preventDefault();
@@ -3240,13 +3261,8 @@ el.purchaseForm.addEventListener('submit', async event => {
   }
 
   try {
-    const quoteFile = el.purchaseQuotePdf?.files?.[0] || null;
-    if (quoteFile && quoteFile.type && quoteFile.type !== 'application/pdf') {
-      throw new Error('La oferta debe ser PDF.');
-    }
-    if (quoteFile && quoteFile.size > 8 * 1024 * 1024) {
-      throw new Error('La oferta PDF supera 8 MB.');
-    }
+    const quoteFiles = purchaseSelectedFiles_();
+    validatePurchaseFiles_(quoteFiles);
 
     const payload = {
       clientRequestId: el.purchaseClientRequestId.value || newClientRequestId(),
@@ -3261,10 +3277,9 @@ el.purchaseForm.addEventListener('submit', async event => {
       siteContact: el.purchaseContact.value,
       notes: el.purchaseNotes.value,
       materials: collectMaterials(),
-      quotePdf: null
     };
 
-    state.pendingPurchaseQuoteFile = quoteFile;
+    state.pendingPurchaseFiles = quoteFiles;
     state.pendingPurchaseQuotePdf = null;
     setPurchaseSubmitting(true);
     setStatus(el.purchaseModalStatus, 'Guardando solicitud… No vuelvas a pulsar Crear solicitud.', 'info');
@@ -3276,7 +3291,7 @@ el.purchaseForm.addEventListener('submit', async event => {
     setStatus(el.purchaseModalStatus, error?.message || 'No se ha podido preparar la solicitud.', 'error');
     setStatus(
       el.purchaseStatus,
-      error && error.message ? error.message : 'No se ha podido preparar la oferta PDF.',
+      error && error.message ? error.message : 'No se han podido preparar los archivos adjuntos.',
       'error'
     );
   }
@@ -3287,6 +3302,7 @@ async function handlePurchaseCreate(payload) {
   if (!payload?.ok) {
     state.pendingPurchaseQuotePdf = null;
     state.pendingPurchaseQuoteFile = null;
+    state.pendingPurchaseFiles = [];
     const errorMessage = payload?.message || 'No se ha podido crear la solicitud.';
     setStatus(el.purchaseModalStatus, errorMessage, 'error');
     setStatus(el.purchaseStatus, errorMessage, 'error');
@@ -3297,18 +3313,17 @@ async function handlePurchaseCreate(payload) {
   state.purchaseSuggestionsLoadedAt = 0;
   state.pendingPurchaseNotification = {
     requestId: payload.requestId,
-    quotePdf: null
+    attachments: null
   };
   state.purchaseNotice = 'Solicitud ' + payload.requestId +
     ' guardada. Enviando correo a Administración… No cierres la página hasta confirmar el envío.';
   setStatus(el.purchaseStatus, state.purchaseNotice);
   document.getElementById('purchaseRetryEmail')?.classList.add('hidden');
   try {
-    state.pendingPurchaseQuotePdf = await getPurchaseQuotePdfPayload(state.pendingPurchaseQuoteFile);
-    state.pendingPurchaseNotification.quotePdf = state.pendingPurchaseQuotePdf;
+    state.pendingPurchaseNotification.attachments = await purchaseFilesPayload_(state.pendingPurchaseFiles);
     postToBackend('purchaseNotify', state.pendingPurchaseNotification);
   } catch (error) {
-    state.purchaseNotice = 'Solicitud guardada, pero no se pudo preparar el PDF: ' +
+    state.purchaseNotice = 'Solicitud guardada, pero no se pudieron preparar los adjuntos: ' +
       (error?.message || String(error)) + '. Puedes reintentar el envío.';
     setStatus(el.purchaseStatus, state.purchaseNotice, 'error');
     document.getElementById('purchaseRetryEmail')?.classList.remove('hidden');
@@ -3320,13 +3335,21 @@ function handlePurchaseNotify(payload) {
     state.pendingPurchaseNotification = null;
     state.pendingPurchaseQuotePdf = null;
     state.pendingPurchaseQuoteFile = null;
+    state.pendingPurchaseFiles = [];
     state.purchaseNotice = payload.message || 'Correo enviado a Administración.';
   } else {
     state.purchaseNotice = (payload?.message || 'Error al enviar el correo.') +
       ' La solicitud está guardada. Puedes reintentar el envío sin crear otra.';
   }
   setStatus(el.purchaseStatus, state.purchaseNotice, payload?.ok ? 'success' : 'error');
-  document.getElementById('purchaseRetryEmail')?.classList.toggle('hidden', !!payload?.ok);
+  if (payload?.emailUncertain) {
+    state.pendingPurchaseNotification = null;
+    state.pendingPurchaseFiles = [];
+    state.purchaseNotice = (payload.message || 'Resultado del envío incierto.') +
+      ' No reenvíes sin verificarlo con Administración.';
+    setStatus(el.purchaseStatus, state.purchaseNotice, 'error');
+  }
+  document.getElementById('purchaseRetryEmail')?.classList.toggle('hidden', !!payload?.ok || !!payload?.emailUncertain);
   postToBackend('purchaseList', {projectId: state.currentProject.id});
 }
 
