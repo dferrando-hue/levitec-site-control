@@ -733,6 +733,9 @@ window.addEventListener('message', event => {
     case 'mechanicalDrawingList':
       handleDrawingList(msg.payload);
       break;
+    case 'mechanicalDrawingPreparationSave':
+      mdcPreparationReply(msg.payload,event);
+      break;
     case 'mechanicalDrawingSave':
       handleDrawingSave(msg.payload);
       break;
@@ -1576,7 +1579,7 @@ function renderMechanicalSubmittals() {
     });
 
     const linked=(state.mechanical.drawings||[]).filter(x=>(x.submittalRef||'').split(/\s*\|\s*/).includes(item.technicalNumber));
-    if(linked.length){const details=document.createElement('details');const summary=document.createElement('summary');summary.textContent=linked.length+' planos asociados';details.appendChild(summary);linked.forEach(x=>{const b=document.createElement('button');b.type='button';b.className='btn btn-secondary btn-sm';b.textContent=x.code+' · Rev. '+(x.revision||'—');b.title=x.title;b.addEventListener('click',()=>openDrawingModal(x));details.appendChild(b);});tr.cells[0].appendChild(details);}
+    if(linked.length) tr.cells[0].appendChild(mdcPreparationChecklist(linked));
     el.mechanicalSubmittalBody.appendChild(tr);
   });
 }
@@ -5488,3 +5491,51 @@ $('warehouseSyncOrdersBtn')?.addEventListener('click',()=>{
   postToBackend('warehouseSyncConfirmedOrders',{projectId:state.currentProject.id});
 });
 })();
+
+// MDC checklist: independent requests avoid interrupting the shared backend iframe.
+const mdcPreparationPending=new Map();
+function mdcPreparationChecklist(linked){
+  const details=document.createElement('details'), summary=document.createElement('summary');
+  details.dataset.mdcIds=JSON.stringify(linked.map(x=>x.id));
+  summary.textContent=linked.filter(x=>x.prepared).length+'/'+linked.length+' planos preparados';
+  details.appendChild(summary);
+  linked.forEach(x=>{
+    const row=document.createElement('div');row.dataset.mdcDrawing=x.id;
+    row.style.cssText='display:flex;align-items:flex-start;gap:8px;padding:8px 0;border-bottom:1px solid #e1e5e9';
+    const check=document.createElement('input');check.type='checkbox';check.checked=!!x.prepared;check.title='Preparado';check.setAttribute('aria-label','Preparado '+x.code);check.style.cssText='width:18px;height:18px;flex:none;margin-top:3px';
+    const body=document.createElement('div');body.style.cssText='flex:1;min-width:0';
+    const code=document.createElement('strong');code.textContent=x.code+' · Rev. '+(x.revision||'—');code.title=x.title;
+    const path=document.createElement('input');path.type='text';path.value=x.path||'';path.placeholder='Ruta del plano…';path.maxLength=4000;path.setAttribute('aria-label','Ruta '+x.code);path.style.cssText='display:block;width:100%;box-sizing:border-box;margin-top:4px;padding:6px;border:1px solid #cbd2d9;border-radius:5px;font:inherit';
+    const status=document.createElement('small');status.setAttribute('aria-live','polite');
+    check.disabled=path.disabled=!state.mechanical.drawingCanEdit||mdcPreparationPending.has(x.id);
+    const save=()=>mdcPreparationSave(x,check.checked,path.value,status);
+    check.addEventListener('change',save);path.addEventListener('change',save);path.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();path.blur();}});
+    body.append(code,path,status);row.append(check,body);details.appendChild(row);
+  });return details;
+}
+function mdcPreparationRows(id){return [...document.querySelectorAll('[data-mdc-drawing]')].filter(r=>r.dataset.mdcDrawing===id);}
+function mdcPreparationSave(x,prepared,path,status){
+  if(mdcPreparationPending.has(x.id))return;
+  if(checkSessionExpiry_()){status.textContent='Sesión caducada. Renueva el acceso.';return;}
+  if(prepared===!!x.prepared&&path===(x.path||''))return;
+  const queryId=crypto.randomUUID(),projectId=state.currentProject.id;
+  const frame=document.createElement('iframe'),form=el.backendForm.cloneNode(true);
+  frame.hidden=true;frame.name='mdc-'+queryId;form.hidden=true;form.removeAttribute('id');form.target=frame.name;
+  form.elements.namedItem('action').value='mechanicalDrawingPreparationSave';form.elements.namedItem('credential').value=state.credential||'';
+  form.elements.namedItem('payload').value=JSON.stringify({queryId,projectId,drawingId:x.id,prepared,path,revision:x.revision||'',expectedUpdatedAt:x.updatedAt||'',expectedPath:x.path||'',expectedPrepared:!!x.prepared});
+  form.querySelectorAll('[id]').forEach(n=>n.removeAttribute('id'));
+  const pending={queryId,projectId,x,frame,form};mdcPreparationPending.set(x.id,pending);
+  mdcPreparationRows(x.id).forEach(r=>{r.querySelectorAll('input').forEach(n=>n.disabled=true);r.querySelector('small').textContent='Guardando…';});
+  pending.timer=setTimeout(()=>mdcPreparationReply({drawingId:x.id,queryId,projectId,ok:false,message:'Sin confirmación. Recarga antes de reintentar.'}),35000);
+  document.body.append(frame,form);try{form.submit();}catch(e){mdcPreparationReply({drawingId:x.id,queryId,projectId,ok:false,message:e.message});}
+}
+function mdcPreparationReply(p,event){
+  const pending=mdcPreparationPending.get(p?.drawingId);
+  if(!pending||pending.queryId!==p.queryId||pending.projectId!==p.projectId)return;
+  clearTimeout(pending.timer);pending.frame.remove();pending.form.remove();mdcPreparationPending.delete(p.drawingId);
+  if(state.currentProject?.id!==p.projectId)return;
+  const x=(state.mechanical.drawings||[]).find(d=>d.id===p.drawingId);if(!x)return;
+  if(p.ok){Object.assign(x,{prepared:p.prepared,path:p.path,updatedAt:p.updatedAt});Object.assign(pending.x,x);}
+  mdcPreparationRows(x.id).forEach(r=>{const [check,path]=r.querySelectorAll('input');check.checked=!!x.prepared;path.value=x.path||'';check.disabled=path.disabled=!state.mechanical.drawingCanEdit;r.querySelector('small').textContent=p.ok?'Guardado':(p.message||'Error al guardar');});
+  document.querySelectorAll('[data-mdc-ids]').forEach(d=>{const ids=JSON.parse(d.dataset.mdcIds);d.querySelector('summary').textContent=ids.filter(id=>state.mechanical.drawings.some(x=>x.id===id&&x.prepared)).length+'/'+ids.length+' planos preparados';});
+}
