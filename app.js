@@ -1584,7 +1584,13 @@ function renderMechanicalSubmittals() {
       const drawings = Array.isArray(state.mechanical.drawings) ? state.mechanical.drawings : [];
       const ref = String(item.technicalNumber ?? '').trim().toUpperCase();
       const linked = ref ? drawings.filter(x => x && String(x.submittalRef ?? '').split(/\s*\|\s*/).some(r => r.trim().toUpperCase() === ref)) : [];
-      if (linked.length) tr.cells[0].appendChild(mdcPreparationChecklist(linked));
+      if (linked.length) {
+        const details=mdcPreparationChecklist(linked), toggle=document.createElement('button');
+        toggle.type='button';toggle.className='btn btn-secondary btn-sm';toggle.style.cssText='display:block;margin-top:4px;padding:2px 7px;font-size:11px';
+        const extra=document.createElement('tr'), cell=document.createElement('td');cell.colSpan=8;cell.style.cssText='padding:4px 12px 10px;background:#f8fafb';extra.hidden=true;
+        details.open=true;details.querySelector('summary').hidden=true;cell.appendChild(details);extra.appendChild(cell);tr.after(extra);tr.cells[0].appendChild(toggle);
+        details._mdcToggle=toggle;mdcRefreshSummary(details);toggle.addEventListener('click',()=>{extra.hidden=!extra.hidden;toggle.setAttribute('aria-expanded',String(!extra.hidden));});toggle.setAttribute('aria-expanded','false');
+      } else if(String(item.subpackage).toUpperCase()==='DRAWINGS') {const note=document.createElement('small');note.textContent=state.mechanical.drawingsLoading?'Cargando planos…':state.mechanical.drawingsLoaded?'Sin planos asociados':'Planos no disponibles';tr.cells[0].appendChild(note);}
     } catch (error) {
       console.error('MDC checklist', error);
       const warning = document.createElement('small');
@@ -1969,6 +1975,7 @@ function openMechanicalSubmittalModal(item = null) {
   el.deleteMechanicalSubmittalBtn.classList.toggle('hidden', !item);
 
   el.mechanicalSubmittalModal.classList.remove('hidden');
+  mdcUpdateSendOption();
 }
 
 
@@ -1994,6 +2001,7 @@ function submitMechanicalSubmittal(event) {
     return;
   }
 
+  if(!mdcCanSubmit()){window.alert('Completa todos los checks y rutas antes de marcar Enviado.');return;}
   if(checkSessionExpiry_()) return;
   if(!mechanicalSaveStart('mechanicalSubmittalSave',el.mechanicalSubmittalForm.querySelector('[type=submit]'),el.mechanicalSubmittalModal)) return;
   postToBackend('mechanicalSubmittalSave', {
@@ -5198,7 +5206,7 @@ function handleDrawingList(payload) {
   m.drawings=payload.drawings||[];m.drawingLinks=payload.links||[];m.drawingHistory=[];
   m.drawingCanEdit=!!payload.canEdit;m.drawingCanValidate=!!payload.canValidate;m.drawingsLoaded=true;
   document.getElementById('mechNewDrawing').classList.toggle('hidden',!m.drawingCanEdit);
-  renderDrawingOverview();renderDrawings();renderMyDrawingPending();renderMechanicalSubmittals();
+  renderDrawingOverview();renderDrawings();renderMyDrawingPending();renderMechanicalSubmittals();mdcUpdateSendOption();
   if(state.mechanical.milestones.length) renderMechanicalReadiness();
 }
 function handleDrawingHistory(payload) {
@@ -5508,12 +5516,12 @@ function mdcPreparationChecklist(linked){
   details.appendChild(summary);
   linked.forEach(x=>{
     const row=document.createElement('div');row.dataset.mdcDrawing=x.id;
-    row.style.cssText='display:flex;align-items:flex-start;gap:8px;padding:8px 0;border-bottom:1px solid #e1e5e9';
+    row.style.cssText='display:grid;grid-template-columns:20px minmax(0,1fr);align-items:center;gap:8px;padding:3px 0;border-bottom:1px solid #e1e5e9';
     const check=document.createElement('input');check.type='checkbox';check.checked=!!x.prepared;check.title='Preparado';check.setAttribute('aria-label','Preparado '+x.code);check.style.cssText='width:18px;height:18px;flex:none;margin-top:3px';
-    const body=document.createElement('div');body.style.cssText='flex:1;min-width:0';
-    const code=document.createElement('strong');code.textContent=x.code+' · Rev. '+(x.revision||'—');code.title=x.title;
-    const path=document.createElement('input');path.type='text';path.value=x.path||'';path.placeholder='Ruta del plano…';path.maxLength=4000;path.setAttribute('aria-label','Ruta '+x.code);path.style.cssText='display:block;width:100%;box-sizing:border-box;margin-top:4px;padding:6px;border:1px solid #cbd2d9;border-radius:5px;font:inherit';
-    const status=document.createElement('small');status.setAttribute('aria-live','polite');
+    const body=document.createElement('div');body.style.cssText='display:grid;grid-template-columns:minmax(230px,1fr) minmax(150px,1.3fr) minmax(55px,auto);align-items:center;gap:8px;min-width:0';
+    const code=document.createElement('strong');code.textContent=x.code+' · Rev. '+(x.revision||'—');code.title=x.title;code.style.cssText='font-size:11px;overflow-wrap:anywhere';
+    const path=document.createElement('input');path.type='text';path.value=x.path||'';path.placeholder='Ruta del plano…';path.maxLength=4000;path.setAttribute('aria-label','Ruta '+x.code);path.style.cssText='display:block;width:100%;box-sizing:border-box;margin:0;padding:4px 6px;border:1px solid #cbd2d9;border-radius:5px;font:inherit';
+    const status=document.createElement('small');status.setAttribute('aria-live','polite');status.style.cssText='font-size:10px;overflow-wrap:anywhere';
     check.disabled=path.disabled=!state.mechanical.drawingCanEdit||mdcPreparationPending.has(x.id);
     const save=()=>mdcPreparationSave(x,check.checked,path.value,status);
     check.addEventListener('change',save);path.addEventListener('change',save);path.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();path.blur();}});
@@ -5543,7 +5551,25 @@ function mdcPreparationReply(p,event){
   if(state.currentProject?.id!==p.projectId)return;
   const x=(state.mechanical.drawings||[]).find(d=>d.id===p.drawingId);if(!x)return;
   if(p.ok){Object.assign(x,{prepared:p.prepared,path:p.path,updatedAt:p.updatedAt});Object.assign(pending.x,x);}
-  mdcPreparationRows(x.id).forEach(r=>{const [check,path]=r.querySelectorAll('input');check.checked=!!x.prepared;path.value=x.path||'';check.disabled=path.disabled=!state.mechanical.drawingCanEdit;r.querySelector('small').textContent=p.ok?'Guardado':(p.message||'Error al guardar');});
-  document.querySelectorAll('[data-mdc-ids]').forEach(d=>{const ids=JSON.parse(d.dataset.mdcIds);d.querySelector('summary').textContent=ids.filter(id=>state.mechanical.drawings.some(x=>x.id===id&&x.prepared)).length+'/'+ids.length+' planos preparados';});
+  mdcPreparationRows(x.id).forEach(r=>{const [check,path]=r.querySelectorAll('input');check.checked=!!x.prepared;path.value=x.path||'';check.disabled=path.disabled=!state.mechanical.drawingCanEdit;r.querySelector('small').textContent=p.ok?(p.notification||'Guardado'):(p.message||'Error al guardar');});
+  document.querySelectorAll('[data-mdc-ids]').forEach(mdcRefreshSummary);mdcUpdateSendOption();
 }
+
+function mdcRefreshSummary(d){
+ const ids=JSON.parse(d.dataset.mdcIds), rows=ids.map(id=>state.mechanical.drawings.find(x=>x.id===id));
+ const count=rows.filter(x=>x?.prepared&&String(x.path||'').trim()).length;
+ const label=count+'/'+ids.length+' preparados'+(count===ids.length?' · Listo':'');
+ d.querySelector('summary').textContent=label;if(d._mdcToggle)d._mdcToggle.textContent='▸ '+label;
+}
+function mdcCanSubmit(force=false){
+ const item=state.mechanical.selectedSubmittal, ref=el.mechanicalSubmittalTechnicalNumber.value.trim().toUpperCase(), selected=el.mechanicalSubmittalSubpackage.value;
+ const pkg=selected==='__NEW__'?el.mechanicalNewSubpackage.value:selected;
+ if(!force&&el.mechanicalSubmittalStatus.value!=='SUBMITTED')return true;
+ if(![pkg,item?.subpackage].some(x=>String(x||'').trim().toUpperCase()==='DRAWINGS'))return true;
+ if(item?.status==='SUBMITTED'&&String(item.technicalNumber||'').trim().toUpperCase()===ref&&String(item.revision||'')===el.mechanicalSubmittalRevision.value)return true;
+ const rows=(state.mechanical.drawings||[]).filter(x=>String(x.submittalRef||'').split('|').some(r=>r.trim().toUpperCase()===ref));
+ return state.mechanical.drawingsLoaded&&rows.length>0&&rows.every(x=>x.prepared&&String(x.path||'').trim()&&!mdcPreparationPending.has(x.id));
+}
+function mdcUpdateSendOption(){const option=el.mechanicalSubmittalStatus?.querySelector('option[value="SUBMITTED"]');if(option){option.disabled=!mdcCanSubmit(true);option.title=option.disabled?'Completa todos los checks y rutas':'';}}
+[el.mechanicalSubmittalTechnicalNumber,el.mechanicalSubmittalSubpackage,el.mechanicalNewSubpackage,el.mechanicalSubmittalRevision].forEach(n=>n?.addEventListener('change',mdcUpdateSendOption));
 })();
