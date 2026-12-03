@@ -5525,7 +5525,12 @@ function mdcPreparationChecklist(linked){
     check.disabled=path.disabled=!state.mechanical.drawingCanEdit||mdcPreparationPending.has(x.id);
     const save=()=>mdcPreparationSave(x,check.checked,path.value,status);
     check.addEventListener('change',save);path.addEventListener('change',save);path.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();path.blur();}});
-    body.append(code,path,status);row.append(check,body);details.appendChild(row);
+    const label=document.createElement('div');label.style.cssText='min-width:0;display:grid;gap:2px';
+    const title=document.createElement('span');title.textContent=String(x.title||'').trim()||'Sin título registrado';title.style.cssText='font-size:10px;color:#627181;line-height:1.3;overflow-wrap:anywhere';label.append(code,title);
+    const route=document.createElement('div');route.style.cssText='display:flex;align-items:center;gap:5px;min-width:0';path.style.flex='1';path.style.minWidth='0';
+    const copy=document.createElement('button');copy.type='button';copy.textContent='Copiar';copy.title='Copiar ruta del plano';copy.style.cssText='flex:none;padding:4px 7px;border:1px solid #cbd2d9;border-radius:5px;background:white;color:#243746;font-size:10px;cursor:pointer';
+    copy.addEventListener('click',async()=>{if(!path.value.trim()){status.textContent='Sin ruta';return;}try{await navigator.clipboard.writeText(path.value);status.textContent='Copiada';}catch(e){path.focus();path.select();status.textContent='Pulsa Ctrl+C';}});
+    route.append(path,copy);body.append(label,route,status);row.append(check,body);details.appendChild(row);
   });return details;
 }
 function mdcPreparationRows(id){return [...document.querySelectorAll('[data-mdc-drawing]')].filter(r=>r.dataset.mdcDrawing===id);}
