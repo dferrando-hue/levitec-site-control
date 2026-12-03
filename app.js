@@ -2,6 +2,7 @@
 'use strict';
 
 const CONFIG = window.LEVITEC_CONFIG;
+const mdcPreparationPending=new Map();
 
 const state = {
   credential: null,
@@ -1579,8 +1580,11 @@ function renderMechanicalSubmittals() {
     });
 
     const linked=(state.mechanical.drawings||[]).filter(x=>(x.submittalRef||'').split(/\s*\|\s*/).includes(item.technicalNumber));
-    if(linked.length) tr.cells[0].appendChild(mdcPreparationChecklist(linked));
     el.mechanicalSubmittalBody.appendChild(tr);
+    if(linked.length) {
+      try { tr.cells[0].appendChild(mdcPreparationChecklist(linked)); }
+      catch(error) { console.error("MDC checklist", error); const warning=document.createElement("small"); warning.textContent=linked.length+" planos asociados · Checklist no disponible"; tr.cells[0].appendChild(warning); }
+    }
   });
 }
 
@@ -5490,10 +5494,7 @@ $('warehouseSyncOrdersBtn')?.addEventListener('click',()=>{
   },15000);
   postToBackend('warehouseSyncConfirmedOrders',{projectId:state.currentProject.id});
 });
-})();
-
 // MDC checklist: independent requests avoid interrupting the shared backend iframe.
-const mdcPreparationPending=new Map();
 function mdcPreparationChecklist(linked){
   const details=document.createElement('details'), summary=document.createElement('summary');
   details.dataset.mdcIds=JSON.stringify(linked.map(x=>x.id));
@@ -5539,3 +5540,4 @@ function mdcPreparationReply(p,event){
   mdcPreparationRows(x.id).forEach(r=>{const [check,path]=r.querySelectorAll('input');check.checked=!!x.prepared;path.value=x.path||'';check.disabled=path.disabled=!state.mechanical.drawingCanEdit;r.querySelector('small').textContent=p.ok?'Guardado':(p.message||'Error al guardar');});
   document.querySelectorAll('[data-mdc-ids]').forEach(d=>{const ids=JSON.parse(d.dataset.mdcIds);d.querySelector('summary').textContent=ids.filter(id=>state.mechanical.drawings.some(x=>x.id===id&&x.prepared)).length+'/'+ids.length+' planos preparados';});
 }
+})();
