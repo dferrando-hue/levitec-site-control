@@ -1579,11 +1579,17 @@ function renderMechanicalSubmittals() {
       openMechanicalSubmittalModal(item);
     });
 
-    const linked=(state.mechanical.drawings||[]).filter(x=>(x.submittalRef||'').split(/\s*\|\s*/).includes(item.technicalNumber));
     el.mechanicalSubmittalBody.appendChild(tr);
-    if(linked.length) {
-      try { tr.cells[0].appendChild(mdcPreparationChecklist(linked)); }
-      catch(error) { console.error("MDC checklist", error); const warning=document.createElement("small"); warning.textContent=linked.length+" planos asociados · Checklist no disponible"; tr.cells[0].appendChild(warning); }
+    try {
+      const drawings = Array.isArray(state.mechanical.drawings) ? state.mechanical.drawings : [];
+      const ref = String(item.technicalNumber ?? '').trim().toUpperCase();
+      const linked = ref ? drawings.filter(x => x && String(x.submittalRef ?? '').split(/\s*\|\s*/).some(r => r.trim().toUpperCase() === ref)) : [];
+      if (linked.length) tr.cells[0].appendChild(mdcPreparationChecklist(linked));
+    } catch (error) {
+      console.error('MDC checklist', error);
+      const warning = document.createElement('small');
+      warning.textContent = 'Checklist no disponible';
+      tr.cells[0].appendChild(warning);
     }
   });
 }
