@@ -15,7 +15,7 @@ const FRONTEND_ORIGIN =
 
 const APP = {
   NAME: 'LEVITEC SITE CONTROL',
-  VERSION: '1.12.3-rc13',
+  VERSION: '1.12.4-purchase-multifile',
   MESSAGE_SOURCE: 'LEVITEC_SITE_CONTROL'
 };
 
@@ -79,7 +79,9 @@ const PURCHASE_HEADERS = [
   'FECHA_INICIO_TRAMITACION',
   'EMAIL_ESTADO',
   'EMAIL_FECHA_ENVIO',
-  'EMAIL_ERROR'
+  'EMAIL_ERROR',
+  'EMAIL_DESTINATARIOS',
+  'EMAIL_ADJUNTOS'
 ];
 
 
@@ -149,19 +151,19 @@ function doPost(e) {
         return postMessageHtml_(purchaseUpdateStatus_(p), 'purchaseUpdateStatus');
 
       case 'warehouseSyncConfirmedOrders':
-        return postMessageHtml_(warehouseSyncConfirmedOrders_(p), 'warehouseSyncConfirmedOrders');
+        return warehouseModuleReply_(p, warehouseSyncConfirmedOrders_, 'warehouseSyncConfirmedOrders');
 
       case 'warehouseReceiptDestinations':
         return warehouseModuleReply_(p,warehouseReceiptDestinationsRC13_,'warehouseReceiptDestinations');
 
       case 'warehouseOrderProgress':
-        return postMessageHtml_(warehouseOrderProgress_(p), 'warehouseOrderProgress');
+        return warehouseModuleReply_(p, warehouseOrderProgress_, 'warehouseOrderProgress');
 
       case 'purchaseStartProcessing':
         return postMessageHtml_(purchaseStartProcessing_(p), 'purchaseStartProcessing');
 
       case 'deliveryList':
-        return postMessageHtml_(deliveryList_(p), 'deliveryList');
+        return warehouseModuleReply_(p, deliveryList_, 'deliveryList');
 
       case 'deliveryCommentsList':
         return postMessageHtml_(deliveryCommentsList_(p), 'deliveryCommentsList');
@@ -173,7 +175,7 @@ function doPost(e) {
         return postMessageHtml_(deliveryUpdateDate_(p), 'deliveryUpdateDate');
 
       case 'deliveryConfirmReceipt':
-        return postMessageHtml_(deliveryConfirmReceipt_(p), 'deliveryConfirmReceipt');
+        return postMessageHtml_({ok:false,message:'La recepción se registra en Warehouse. Abre allí el pedido para recibirlo.'}, 'deliveryConfirmReceipt');
 
       case 'subcontractWorkSave':
         return postMessageHtml_(subcontractWorkSave_(p), 'subcontractWorkSave');
@@ -974,6 +976,15 @@ function purchaseAdministrationRecipients_(projectId) {
   if (invalid.length) {
     throw new Error('EMAIL_EMPRESA contiene direcciones no válidas: ' + invalid.join(', '));
   }
+
+  // Canal de Microsoft Teams para avisos de pedidos de ZAZ081 y ZAZ091.
+  // No se registra como usuario en USUARIOS ni USUARIO_PROYECTO.
+  const teamsChannelEmail = 'e229c993.levitec.es@emea.teams.ms';
+  if (['ZAZ081', 'ZAZ091'].includes(cleanKey_(projectId)) &&
+      !recipients.includes(teamsChannelEmail)) {
+    recipients.push(teamsChannelEmail);
+  }
+
   return recipients;
 }
 
@@ -988,25 +999,47 @@ function purchaseProjectName_(projectId) {
 }
 
 
-function purchaseQuoteBlob_(quotePdf) {
-  if (!quotePdf || !quotePdf.base64) return null;
-
-  const mimeType = cleanText_(quotePdf.mimeType) || 'application/pdf';
-  if (mimeType !== 'application/pdf') {
-    throw new Error('La oferta adjunta debe ser un archivo PDF.');
-  }
-
-  const bytes = Utilities.base64Decode(String(quotePdf.base64));
-  const maxBytes = 8 * 1024 * 1024;
-
-  if (bytes.length > maxBytes) {
-    throw new Error('La oferta PDF supera 8 MB.');
-  }
-
-  const fileName = cleanText_(quotePdf.name) || 'oferta.pdf';
-  const safeName = /\.pdf$/i.test(fileName) ? fileName : fileName + '.pdf';
-
-  return Utilities.newBlob(bytes, 'application/pdf', safeName);
+// Adjuntos: compatibilidad con quotePdf legado y attachments nuevo.
+const PURCHASE_ATTACHMENT_TYPES_ = {
+  pdf:'application/pdf',jpg:'image/jpeg',jpeg:'image/jpeg',
+  png:'image/png',webp:'image/webp',doc:'application/msword',
+  docx:'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  xls:'application/vnd.ms-excel',
+  xlsx:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  csv:'text/csv',txt:'text/plain'
+};
+function purchaseAttachments_(payload) {
+  const input = Array.isArray(payload.attachments) ? payload.attachments :
+    (payload.quotePdf && payload.quotePdf.base64 ? [payload.quotePdf] : []);
+  if (input.length > 10) throw new Error('Máximo 10 archivos por solicitud.');
+  const output = [];
+  let total = 0;
+  input.forEach((file, index) => {
+    if (!file || typeof file !== 'object') throw new Error('Adjunto no válido.');
+    const name = cleanText_(file.name);
+    if (!name || name.length > 180 || /[\/\\\x00-\x1f]/.test(name))
+      throw new Error('Nombre de adjunto no válido en archivo ' + (index + 1) + '.');
+    const ext = name.split('.').pop().toLowerCase();
+    const mime = PURCHASE_ATTACHMENT_TYPES_[ext];
+    if (!mime) throw new Error('Formato no admitido: ' + name);
+    if (cleanText_(file.mimeType) && cleanText_(file.mimeType) !== mime &&
+        cleanText_(file.mimeType) !== 'application/octet-stream')
+      throw new Error('Tipo de archivo incompatible: ' + name);
+    const base64 = String(file.base64 || '');
+    if (!base64 || !/^[A-Za-z0-9+/]*={0,2}$/.test(base64) || base64.length % 4 !== 0)
+      throw new Error('Contenido adjunto inválido: ' + name);
+    // Evitar decodificar un archivo que excede el límite.
+    if (base64.length > Math.ceil(8 * 1024 * 1024 / 3) * 4)
+      throw new Error('El archivo ' + name + ' supera 8 MB.');
+    const bytes = Utilities.base64Decode(base64);
+    if (bytes.length > 8 * 1024 * 1024)
+      throw new Error('El archivo ' + name + ' supera 8 MB.');
+    total += bytes.length;
+    if (total > 15 * 1024 * 1024)
+      throw new Error('Los adjuntos superan 15 MB en total.');
+    output.push(Utilities.newBlob(bytes, mime, name));
+  });
+  return output;
 }
 
 
@@ -1074,13 +1107,13 @@ function purchaseRequestEmailHtml_(request) {
       </table>
 
       <p style="margin-top:20px;font-size:11px;color:#72838d">
-        Si la solicitud incluía una oferta PDF, se adjunta a este correo. El archivo no se almacena permanentemente en Site Control ni en Google Drive.
+        Los documentos seleccionados se adjuntan a este correo. Los archivos no se almacenan permanentemente en Site Control ni en Google Drive.
       </p>
     </div>`;
 }
 
 
-function notifyAdministrationPurchaseRequest_(request, quoteBlob, recipients) {
+function notifyAdministrationPurchaseRequest_(request, attachments, recipients) {
   const subject =
     '[Site Control] ' + request.requestId +
     ' · ' + request.projectId +
@@ -1091,8 +1124,8 @@ function notifyAdministrationPurchaseRequest_(request, quoteBlob, recipients) {
     name: 'LEVITEC Site Control'
   };
 
-  if (quoteBlob) {
-    options.attachments = [quoteBlob];
+  if (attachments && attachments.length) {
+    options.attachments = attachments;
   }
 
   MailApp.sendEmail(
@@ -1250,8 +1283,8 @@ function purchaseNotify_(p) {
   const requestId = cleanText_(payload.requestId);
   if (!requestId) throw new Error('Identificador de solicitud requerido.');
 
-  // No se guarda el PDF: se recibe únicamente en esta llamada de notificación.
-  const quoteBlob = purchaseQuoteBlob_(payload.quotePdf);
+  // Validar los adjuntos antes de bloquear y marcar el envío.
+  const attachments = purchaseAttachments_(payload);
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(20000)) {
     throw new Error('Hay otra notificación en curso. Vuelve a intentarlo.');
@@ -1307,16 +1340,20 @@ function purchaseNotify_(p) {
       notes: val('OBSERVACIONES'),
       materials
     };
-    ['EMAIL_ESTADO','EMAIL_FECHA_ENVIO','EMAIL_ERROR'].forEach(key => {
+    ['EMAIL_ESTADO','EMAIL_FECHA_ENVIO','EMAIL_ERROR','EMAIL_DESTINATARIOS','EMAIL_ADJUNTOS'].forEach(key => {
       if (headers[key] === undefined) throw new Error('Falta la columna ' + key + ' para registrar el envío.');
     });
     const r = index + 1;
+    // Auditoría de destinatarios y archivos antes de llamar a MailApp.
+    sh.getRange(r,headers.EMAIL_DESTINATARIOS+1).setValue(recipients.join(', '));
+    sh.getRange(r,headers.EMAIL_ADJUNTOS+1).setValue(
+      attachments.map(blob => blob.getName()).join(' | ').slice(0,40000));
     // SC-A02: persistir la intención antes del correo; un resultado incierto no se reenvía.
     sh.getRange(r,headers.EMAIL_ESTADO+1).setValue('ENVIANDO');
     SpreadsheetApp.flush();
     let emailAcknowledged = false;
     try {
-      notifyAdministrationPurchaseRequest_(request, quoteBlob, recipients);
+      notifyAdministrationPurchaseRequest_(request, attachments, recipients);
       emailAcknowledged = true;
       sh.getRange(r,headers.EMAIL_FECHA_ENVIO+1).setValue(
         Utilities.formatDate(new Date(),Session.getScriptTimeZone()||'Europe/Madrid','yyyy-MM-dd HH:mm:ss')
@@ -1565,109 +1602,108 @@ function purchaseUpdateStatus_(p) {
 
   if (expectedDeliveryDate) validateBusinessDateSC3_(expectedDeliveryDate, 'La fecha prevista');
 
-  ensurePurchaseSheet_();
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) throw new Error('Hay otra edición en curso. Vuelve a intentar el guardado.');
+  try {
+    ensurePurchaseSheet_();
 
-  const sh = getSheet_(SHEETS.PURCHASE_REQUESTS);
-  const data = sh.getDataRange().getDisplayValues();
-  const headers = headerMap_(data[0]);
+    const sh = getSheet_(SHEETS.PURCHASE_REQUESTS);
+    const data = sh.getDataRange().getDisplayValues();
+    const headers = headerMap_(data[0]);
 
-  let foundRow = 0;
+    let foundRow = 0;
 
-  for (let i = 1; i < data.length; i++) {
-    if (cleanText_(data[i][headers.REQUEST_ID]) === requestId) {
-      foundRow = i + 1;
-      break;
-    }
-  }
-
-  if (!foundRow) {
-    throw new Error('No existe la solicitud ' + requestId + '.');
-  }
-
-  const projectId =
-    cleanKey_(
-      sh
-        .getRange(foundRow, headers.PROYECTO_ID + 1)
-        .getDisplayValue()
-    );
-
-  requireProjectAccess_(session, projectId);
-
-  const currentStatus = cleanKey_(
-    sh.getRange(foundRow, headers.ESTADO + 1).getDisplayValue()
-  );
-
-  if (
-    currentStatus !== 'PENDIENTE_ADMINISTRACION' &&
-    status === 'PENDIENTE_ADMINISTRACION'
-  ) {
-    throw new Error('No se puede devolver a pendiente una solicitud que ya ha iniciado su tramitación.');
-  }
-
-  if (
-    currentStatus === 'CONFIRMADO_PROVEEDOR' &&
-    status !== 'CONFIRMADO_PROVEEDOR'
-  ) {
-    throw new Error(
-      'El pedido ya está confirmado por proveedor. Puedes editar sus datos, pero no volver a tramitarlo.'
-    );
-  }
-
-  const now = Utilities.formatDate(
-    new Date(),
-    Session.getScriptTimeZone() || 'Europe/Madrid',
-    'yyyy-MM-dd HH:mm:ss'
-  );
-
-  const existingProcessingBy = cleanEmail_(
-    sh.getRange(foundRow, headers.TRAMITADO_POR + 1).getDisplayValue()
-  );
-  const markProcessing =
-    !existingProcessingBy &&
-    ['EN_TRAMITACION', 'PEDIDO_EMITIDO', 'CONFIRMADO_PROVEEDOR'].includes(status);
-
-  const updates = {
-    FAMILIA: family,
-    ESTADO: status,
-    PO_NUMERO: poNumber,
-    FECHA_ENTREGA_PREVISTA: expectedDeliveryDate,
-    FECHA_ACTUALIZACION: now
-  };
-
-  if (markProcessing) {
-    updates.TRAMITADO_POR = session.user.email;
-    updates.FECHA_INICIO_TRAMITACION = now;
-  }
-
-  Object.keys(updates).forEach(header => {
-    if (headers[header] === undefined) {
-      throw new Error('Falta la columna ' + header + ' en SOLICITUDES_PEDIDO.');
+    for (let i = 1; i < data.length; i++) {
+      if (cleanText_(data[i][headers.REQUEST_ID]) === requestId) {
+        foundRow = i + 1;
+        break;
+      }
     }
 
-    sh.getRange(foundRow, headers[header] + 1).setValue(updates[header]);
-  });
+    if (!foundRow) {
+      throw new Error('No existe la solicitud ' + requestId + '.');
+    }
 
-  SpreadsheetApp.flush();
+    const projectId =
+      cleanKey_(
+        sh
+          .getRange(foundRow, headers.PROYECTO_ID + 1)
+          .getDisplayValue()
+      );
 
-  let warehouseSync = null;
-  if (status === 'CONFIRMADO_PROVEEDOR') {
-    const rowForSync = readTable_(SHEETS.PURCHASE_REQUESTS)
-      .find(r => cleanText_(r.REQUEST_ID) === requestId);
-    warehouseSync = warehouseSyncOne_(rowForSync, false);
+    requireProjectAccess_(session, projectId);
+
+    const currentStatus = cleanKey_(
+      sh.getRange(foundRow, headers.ESTADO + 1).getDisplayValue()
+    );
+
+    if (
+      currentStatus !== 'PENDIENTE_ADMINISTRACION' &&
+      status === 'PENDIENTE_ADMINISTRACION'
+    ) {
+      throw new Error('No se puede devolver a pendiente una solicitud que ya ha iniciado su tramitación.');
+    }
+
+    if (
+      currentStatus === 'CONFIRMADO_PROVEEDOR' &&
+      status !== 'CONFIRMADO_PROVEEDOR'
+    ) {
+      throw new Error(
+        'El pedido ya está confirmado por proveedor. Puedes editar sus datos, pero no volver a tramitarlo.'
+      );
+    }
+
+    const now = Utilities.formatDate(
+      new Date(),
+      Session.getScriptTimeZone() || 'Europe/Madrid',
+      'yyyy-MM-dd HH:mm:ss'
+    );
+
+    const existingProcessingBy = cleanEmail_(
+      sh.getRange(foundRow, headers.TRAMITADO_POR + 1).getDisplayValue()
+    );
+    const markProcessing =
+      !existingProcessingBy &&
+      ['EN_TRAMITACION', 'PEDIDO_EMITIDO', 'CONFIRMADO_PROVEEDOR'].includes(status);
+
+    const updates = {
+      FAMILIA: family,
+      PO_NUMERO: poNumber,
+      FECHA_ENTREGA_PREVISTA: expectedDeliveryDate,
+      FECHA_ACTUALIZACION: now
+    };
+
+    if (markProcessing) {
+      updates.TRAMITADO_POR = session.user.email;
+      updates.FECHA_INICIO_TRAMITACION = now;
+    }
+
+    updates.ESTADO = status;
+    Object.keys(updates).forEach(header => {
+      if (headers[header] === undefined) {
+        throw new Error('Falta la columna ' + header + ' en SOLICITUDES_PEDIDO.');
+      }
+    });
+    Object.keys(updates).forEach(header => {
+      sh.getRange(foundRow, headers[header] + 1).setValue(updates[header]);
+    });
+
+    SpreadsheetApp.flush();
+
+    const warehouseSync = status === 'CONFIRMADO_PROVEEDOR' ? {pending:true} : null;
+    return {
+      ok: true,
+      warehouseSync: warehouseSync,
+      message: 'Pedido actualizado correctamente.' + (warehouseSync ? ' Envío automático a Warehouse pendiente.' : ''),
+      requestId: requestId,
+      status: status,
+      poNumber: poNumber,
+      family: family,
+      expectedDeliveryDate: expectedDeliveryDate
+    };
+  } finally {
+    lock.releaseLock();
   }
-
-  return {
-    ok: true,
-    warehouseSync: warehouseSync,
-    message: warehouseSync && warehouseSync.ok === false
-      ? 'Pedido guardado en Site Control, pero no sincronizado con Warehouse: ' + warehouseSync.error
-      : 'Pedido actualizado correctamente.' + (warehouseSync && warehouseSync.ok ? ' Sincronizado con Warehouse.' : ''),
-    requestId: requestId,
-    status: status,
-    poNumber: poNumber,
-    family: family,
-    expectedDeliveryDate: expectedDeliveryDate
-  };
 }
 
 
@@ -1890,10 +1926,6 @@ function deliveryList_(p) {
         siteContact: cleanText_(row.CONTACTO_OBRA),
         materials: safeJsonParse_(row.MATERIALES_JSON, []),
         purchaseStatus: cleanKey_(row.ESTADO),
-        receiptStatus: cleanKey_(row.RECEPCION_ESTADO),
-        receivedAt: cleanText_(row.FECHA_RECEPCION),
-        receivedBy: cleanText_(row.RECIBIDO_POR),
-        receiptNotes: cleanText_(row.RECEPCION_NOTAS),
         milestoneIds: milestoneIds.filter(id => !!milestoneById[id]),
         milestoneId: milestone ? milestone.milestoneId : '',
         milestoneTitle: milestone ? milestone.title : '',
@@ -2044,18 +2076,7 @@ function deliveryUpdateDate_(p) {
   } finally {
     lock.releaseLock();
   }
-  // La sincronización remota no mantiene el bloqueo ni invalida el cierre local.
-  let sync = null;
-  try {
-    const rowForSync = readTable_(SHEETS.PURCHASE_REQUESTS).find(r=>cleanText_(r.REQUEST_ID)===requestId);
-    if (!rowForSync) throw new Error('No se encuentra el pedido para sincronizar.');
-    requireProjectAccess_(session,cleanKey_(rowForSync.PROYECTO_ID));
-    if (cleanKey_(rowForSync.ESTADO)==='CONFIRMADO_PROVEEDOR') sync = warehouseSyncOne_(rowForSync,false);
-  } catch (err) {
-    sync = {ok:false,error:String(err && err.message || err)};
-  }
-  result.warehouseSync = sync;
-  if (sync && sync.ok===false) result.message += ' Guardado en Site Control; sincronización con Warehouse pendiente: '+sync.error;
+  result.message += ' Los pedidos confirmados se actualizan automáticamente en Warehouse.';
   return result;
 }
 
@@ -2140,70 +2161,6 @@ function deliveryDateApplySC4_(sh,row,h,journal,entry) {
   }
   journal.getRange(entry.row,4).setValue('COMPLETE');
   SpreadsheetApp.flush();
-}
-
-
-function deliveryConfirmReceipt_(p) {
-  const session = requireAuthenticatedUser_(p, 'DELIVERY_VIEW');
-  const payload = parsePayload_(p.payload);
-
-  if (!['ADMIN','PROJECT_MANAGER','SITE_MANAGER','FOREMAN','WAREHOUSE'].includes(cleanKey_(session.user.role))) {
-    throw new Error('No tienes permiso para confirmar recepciones.');
-  }
-
-  const requestId = cleanText_(payload.requestId);
-  const receiptStatus = cleanKey_(payload.receiptStatus);
-  const notes = cleanText_(payload.notes);
-
-  if (!requestId) throw new Error('REQUEST_ID requerido.');
-  if (!['COMPLETA','PARCIAL'].includes(receiptStatus)) throw new Error('Selecciona recepción completa o parcial.');
-  if (receiptStatus === 'PARCIAL' && !notes) throw new Error('En recepción parcial indica qué queda pendiente.');
-
-  ensurePurchaseSheet_();
-
-  const sh = getSheet_(SHEETS.PURCHASE_REQUESTS);
-  const data = sh.getDataRange().getDisplayValues();
-  const headers = headerMap_(data[0]);
-
-  let foundRow = 0;
-  for (let i=1;i<data.length;i++) {
-    if (cleanText_(data[i][headers.REQUEST_ID]) === requestId) {
-      foundRow = i+1;
-      break;
-    }
-  }
-  if (!foundRow) throw new Error('No existe la solicitud ' + requestId + '.');
-
-  const projectId = cleanKey_(sh.getRange(foundRow, headers.PROYECTO_ID+1).getDisplayValue());
-  requireProjectAccess_(session, projectId);
-
-  const now = Utilities.formatDate(
-    new Date(),
-    Session.getScriptTimeZone() || 'Europe/Madrid',
-    'yyyy-MM-dd HH:mm:ss'
-  );
-
-  const updates = {
-    RECEPCION_ESTADO: receiptStatus,
-    FECHA_RECEPCION: now,
-    RECIBIDO_POR: session.user.name || session.user.email,
-    RECEPCION_NOTAS: notes,
-    FECHA_ACTUALIZACION: now
-  };
-
-  Object.keys(updates).forEach(header => {
-    sh.getRange(foundRow, headers[header]+1).setValue(updates[header]);
-  });
-
-  SpreadsheetApp.flush();
-
-  return {
-    ok:true,
-    message:receiptStatus === 'COMPLETA'
-      ? 'Recepción completa confirmada.'
-      : 'Recepción parcial registrada.',
-    requestId:requestId
-  };
 }
 
 
@@ -4983,7 +4940,7 @@ function mechanicalDrawingList_(p) {
      discipline:x.DISCIPLINA,zone:x.ZONA,revision:x.REVISION,status:x.ESTADO,cdeStatus:x.ESTADO_CDE,
      draughtsman:x.DELINEANTE,engineer:x.INGENIERO,unblockOwner:x.RESPONSABLE_DESBLOQUEO,
      deadline:x.FECHA_LIMITE,path:x.RUTA,submittalRef:x.REFERENCIA_SUBMITTAL,notes:x.NOTAS,
-     evidence:x.APROBACION_ARUP_EVIDENCIA,source:x.ORIGEN,submittalRequired:x.TIPO==='ARUP_REFERENCIA'?'SI':cleanKey_(x.SUBMITTAL_REQUERIDO||'NO'),updatedAt:x.FECHA_MODIFICACION}));
+     evidence:x.APROBACION_ARUP_EVIDENCIA,source:x.ORIGEN,submittalRequired:x.TIPO==='ARUP_REFERENCIA'?'SI':cleanKey_(x.SUBMITTAL_REQUERIDO||'NO'),updatedAt:x.FECHA_MODIFICACION, drawingPackage:x.DRAWING_PACKAGE||''}));
   const ids=new Set(drawings.map(x=>x.id));
   const links=readTable_(SHEETS.MILESTONE_DRAWINGS)
     .filter(x=>cleanKey_(x.PROYECTO_ID)===projectId && cleanKey_(x.ACTIVO||'SI')!=='NO' && ids.has(x.PLANO_ID))
@@ -5140,19 +5097,44 @@ function mechanicalMilestoneDrawingsSaveBatch_(p) {
    SITE CONTROL -> WAREHOUSE · CONFIRMED ORDER BRIDGE v1.12.0
    - Upsert by REQUEST_ID, never creates warehouse receipts.
    - Existing receipts remain authoritative in Warehouse.
-   - Initial sync, on-confirm sync, and optional hourly retry.
+   - The scheduled worker scans confirmed orders and retries from a durable outbox.
    ========================================================= */
-const WAREHOUSE_SYNC_SHEET = 'WAREHOUSE_ORDER_SYNC';
-const WAREHOUSE_SYNC_HEADERS = ['REQUEST_ID','PROYECTO_ID','HASH','ESTADO','ULTIMO_INTENTO','ULTIMO_EXITO','ERROR'];
+const WAREHOUSE_SYNC_SHEET = 'WAREHOUSE_ORDER_OUTBOX';
+const WAREHOUSE_SYNC_PAYLOAD = ['PEDIDO_1','PEDIDO_2','PEDIDO_3','PEDIDO_4'];
+const WAREHOUSE_SYNC_HEADERS = ['REQUEST_ID','PROYECTO_ID','HASH','REVISION','ESTADO','INTENTOS','PROXIMO_MS','ACTUALIZADO_MS','ERROR','OPERACION',...WAREHOUSE_SYNC_PAYLOAD];
+const WAREHOUSE_SYNC_HANDLER = 'warehouseSyncConfirmedOrdersScheduled_';
 
-function warehouseSyncSheet_(){
-  const ss=getDb_();
-  let sh=ss.getSheetByName(WAREHOUSE_SYNC_SHEET);
-  if(!sh){sh=ss.insertSheet(WAREHOUSE_SYNC_SHEET);sh.getRange(1,1,1,WAREHOUSE_SYNC_HEADERS.length).setValues([WAREHOUSE_SYNC_HEADERS]);sh.setFrozenRows(1);}
-  return sh;
+function warehouseOutbox_(create){
+  const db=getDb_();
+  let sh=db.getSheetByName(WAREHOUSE_SYNC_SHEET);
+  if(!sh && create) sh=db.insertSheet(WAREHOUSE_SYNC_SHEET);
+  if(!sh) return {sheet:null,records:new Map()};
+  if(!sh.getLastRow() && create){
+    sh.getRange(1,1,1,WAREHOUSE_SYNC_HEADERS.length).setValues([WAREHOUSE_SYNC_HEADERS]);
+    sh.setFrozenRows(1);
+  }
+  const values=sh.getDataRange().getValues();
+  if(values[0].length!==WAREHOUSE_SYNC_HEADERS.length || WAREHOUSE_SYNC_HEADERS.some((h,i)=>values[0][i]!==h))
+    throw new Error('Esquema de WAREHOUSE_ORDER_OUTBOX incompatible.');
+  const records=new Map();
+  values.slice(1).forEach((row,i)=>{
+    if(!row[0]) return;
+    const record=Object.fromEntries(WAREHOUSE_SYNC_HEADERS.map((key,j)=>[key,row[j]]));
+    record.row=i+2;
+    if(records.has(String(record.REQUEST_ID))) throw new Error('Identificador duplicado en WAREHOUSE_ORDER_OUTBOX.');
+    records.set(String(record.REQUEST_ID),record);
+  });
+  return {sheet:sh,records};
 }
-function warehouseSyncTime_(){
-  return Utilities.formatDate(new Date(),Session.getScriptTimeZone()||'Europe/Madrid','yyyy-MM-dd HH:mm:ss');
+function warehouseOutboxSave_(outbox,record){
+  const row=record.row || outbox.sheet.getLastRow()+1;
+  if(row>outbox.sheet.getMaxRows()) outbox.sheet.insertRowsAfter(row-1,1);
+  const textCell=v=>typeof v==='string' && /^[\s\u0000-\u0020]*[=+@-]/.test(v) ? "'"+v : v;
+  outbox.sheet.getRange(row,1,1,WAREHOUSE_SYNC_HEADERS.length)
+    .setValues([WAREHOUSE_SYNC_HEADERS.map(key=>textCell(record[key] ?? ''))]);
+  SpreadsheetApp.flush();
+  record.row=row;
+  outbox.records.set(record.REQUEST_ID,record);
 }
 function warehouseSyncHash_(value){
   const bytes=Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256,JSON.stringify(value));
@@ -5174,69 +5156,194 @@ function warehouseSyncOrderFromRow_(row){
   });
   return {requestId:requestId,projectId:projectId,poNumber:cleanText_(row.PO_NUMERO),supplier:cleanText_(row.PROVEEDOR),family:cleanText_(row.FAMILIA),expectedDeliveryDate:cleanText_(row.FECHA_ENTREGA_PREVISTA),status:'CONFIRMADO_PROVEEDOR',lines:lines};
 }
-function warehouseSyncLog_(requestId,projectId,hash,status,error){
-  const sh=warehouseSyncSheet_(),values=sh.getDataRange().getDisplayValues(),h=headerMap_(values[0]);
-  const idx=values.findIndex((r,i)=>i>0&&cleanText_(r[h.REQUEST_ID])===requestId);
-  const now=warehouseSyncTime_();
-  const previous=idx>0?values[idx]:null;
-  const record={REQUEST_ID:requestId,PROYECTO_ID:projectId,HASH:hash,ESTADO:status,ULTIMO_INTENTO:now,ULTIMO_EXITO:status==='OK'?now:(previous?previous[h.ULTIMO_EXITO]:''),ERROR:String(error||'').slice(0,500)};
-  if(idx>0){WAREHOUSE_SYNC_HEADERS.forEach((key)=>sh.getRange(idx+1,h[key]+1).setValue(record[key]));}
-  else appendRowByHeaders_(sh,record);
-}
-function warehouseSyncOne_(row,force){
-  const requestId=cleanText_(row.REQUEST_ID),projectId=cleanKey_(row.PROYECTO_ID);
-  if(cleanKey_(row.ESTADO)!=='CONFIRMADO_PROVEEDOR')return {requestId,skipped:true,reason:'NO_CONFIRMADO'};
-  let hash='';
-  try{
-    const order=warehouseSyncOrderFromRow_(row);
-    hash=warehouseSyncHash_(order);
-    if(!force){
-      const prev=readTable_(WAREHOUSE_SYNC_SHEET).find(r=>cleanText_(r.REQUEST_ID)===requestId);
-      if(prev&&cleanKey_(prev.ESTADO)==='OK'&&cleanText_(prev.HASH)===hash)return {requestId,skipped:true,reason:'SIN_CAMBIOS'};
-    }
-    const result=warehouseApiCall_('upsertOrder',{order:order});
-    warehouseSyncLog_(requestId,projectId,hash,'OK','');
-    return {requestId,ok:true,updated:!!result.updated};
-  }catch(err){
-    const message=String(err&&err.message||err);
-    try { warehouseSyncLog_(requestId,projectId,hash,'ERROR',message); } catch(logError) { console.error('Warehouse sync log:',String(logError)); }
-    return {requestId,ok:false,error:message};
+function warehouseSyncCandidates_(rows,outbox,legacy){
+  const counts=new Map();
+  for(const row of rows){
+    const id=cleanText_(row.REQUEST_ID);
+    counts.set(id,(counts.get(id)||0)+1);
   }
+  const candidates=[];
+  for(const row of rows){
+    if(cleanKey_(row.ESTADO)!=='CONFIRMADO_PROVEEDOR') continue;
+    const id=cleanText_(row.REQUEST_ID),project=cleanKey_(row.PROYECTO_ID);
+    if(!id || counts.get(id)>1){
+      console.error(JSON.stringify({event:'warehouse_order_invalid_id',requestId:id,projectId:project}));
+      continue;
+    }
+    let order,error,hash;
+    try{
+      order=warehouseSyncOrderFromRow_(row);
+      hash=warehouseSyncHash_(order);
+    }catch(e){
+      error=String(e.message||e);
+      hash=warehouseSyncHash_([project,row.MATERIALES_JSON]);
+    }
+    const prev=outbox.records.get(id);
+    if(prev && ['ENVIANDO','REINTENTO'].includes(prev.ESTADO)){
+      // Un plan interrumpido conserva su cuerpo exacto aunque el pedido de origen cambie.
+      const payload=WAREHOUSE_SYNC_PAYLOAD.map(key=>String(prev[key]||'').slice(2)).join('');
+      const priorOrder=JSON.parse(payload);
+      if(priorOrder.requestId!==id || warehouseSyncHash_(priorOrder)!==prev.HASH)
+        throw new Error('La intención guardada no coincide con su hash: '+id);
+      candidates.push({order:priorOrder,record:{...prev}});
+      continue;
+    }
+    if(!prev && legacy.get(id)===hash && !error) continue;
+    if(prev && prev.HASH===hash && ['OK','CONFLICTO','DATOS_INVALIDOS'].includes(prev.ESTADO)) continue;
+    const same=prev && prev.HASH===hash;
+    candidates.push({order,error,record:{
+      row:prev?.row,REQUEST_ID:id,PROYECTO_ID:project,HASH:hash,
+      REVISION:same ? Number(prev.REVISION) : Math.max(Date.now(),Number(prev?.REVISION||0)+1),
+      INTENTOS:same ? Number(prev.INTENTOS||0) : 0,
+      PROXIMO_MS:same ? Number(prev.PROXIMO_MS||0) : 0,
+      ACTUALIZADO_MS:Number(prev?.ACTUALIZADO_MS||0)
+    }});
+  }
+  return candidates.sort((a,b)=>a.record.PROXIMO_MS-b.record.PROXIMO_MS ||
+    a.record.ACTUALIZADO_MS-b.record.ACTUALIZADO_MS);
 }
+
 function warehouseSyncConfirmedOrders_(p){
   const session=requireAuthenticatedUser_(p,'CORE_VIEW');
   const role=cleanKey_(session.user.role);
-  if(!['ADMIN','PROJECT_MANAGER','SITE_MANAGER','ADMINISTRATION'].includes(role)&&!session.permissions.includes('PURCHASE_MANAGE'))throw new Error('No tienes permiso para sincronizar pedidos.');
-  const payload=parsePayload_(p.payload),projectId=cleanKey_(payload.projectId);
+  if(!['ADMIN','PROJECT_MANAGER','SITE_MANAGER','ADMINISTRATION'].includes(role)&&!session.permissions.includes('PURCHASE_MANAGE'))
+    throw new Error('No tienes permiso para consultar la sincronización.');
+  const projectId=cleanKey_(parsePayload_(p.payload).projectId);
   requireProjectAccess_(session,projectId);
-  ensurePurchaseSheet_();
-  warehouseSyncSheet_();
-  const rows=readTable_(SHEETS.PURCHASE_REQUESTS).filter(r=>cleanKey_(r.PROYECTO_ID)===projectId&&cleanKey_(r.ESTADO)==='CONFIRMADO_PROVEEDOR');
-  const results=rows.map(r=>warehouseSyncOne_(r,true));
-  const sent=results.filter(r=>r.ok).length,failed=results.filter(r=>r.ok===false).length;
-  return {ok:true,projectId:projectId,total:rows.length,synced:sent,failed:failed,results:results,message:'Sincronización: '+sent+' pedido(s) enviados; '+failed+' con incidencias.'};
+  const rows=readTable_(SHEETS.PURCHASE_REQUESTS).filter(r=>cleanKey_(r.PROYECTO_ID)===projectId && cleanKey_(r.ESTADO)==='CONFIRMADO_PROVEEDOR');
+  const outbox=warehouseOutbox_(false),legacy=warehouseLegacySuccesses_();
+  const results=rows.map(row=>{
+    const requestId=cleanText_(row.REQUEST_ID);
+    const record=outbox.records.get(requestId);
+    try{
+      const hash=warehouseSyncHash_(warehouseSyncOrderFromRow_(row));
+      if(record && (record.HASH===hash || ['ENVIANDO','REINTENTO'].includes(record.ESTADO))){
+        return {requestId,status:record.ESTADO,error:record.ERROR,operationId:record.OPERACION};
+      }
+      return {requestId,status:!record && legacy.get(requestId)===hash ? 'OK' : 'PENDIENTE'};
+    }catch(e){return {requestId,status:'DATOS_INVALIDOS',error:String(e.message||e)};}
+  });
+  const synced=results.filter(r=>r.status==='OK').length;
+  const failed=results.filter(r=>r.error).length;
+  return {ok:true,projectId,synced,failed,results:results.filter(r=>r.error).slice(0,12),
+    message:(PropertiesService.getScriptProperties().getProperty('WAREHOUSE_AUTO_SYNC')==='ON'?'':'Envío automático desactivado. ')+synced+' sincronizados · '+(results.length-synced)+' pendientes o con incidencias · '+failed+' con detalle.'};
+}
+function warehouseLegacySuccesses_(){
+  if(!getDb_().getSheetByName('WAREHOUSE_ORDER_SYNC')) return new Map();
+  const rows=readTable_('WAREHOUSE_ORDER_SYNC');
+  const hashes=new Map(),seen=new Set();
+  for(const row of rows){
+    const id=cleanText_(row.REQUEST_ID);
+    if(seen.has(id)) hashes.delete(id);
+    else if(row.ESTADO==='OK') hashes.set(id,cleanText_(row.HASH));
+    seen.add(id);
+  }
+  return hashes;
 }
 function warehouseOrderProgress_(p){
   const session=requireAuthenticatedUser_(p,'DELIVERY_VIEW');
   const payload=parsePayload_(p.payload),projectId=cleanKey_(payload.projectId);
   requireProjectAccess_(session,projectId);
   const remote=warehouseApiCall_('orderProgress',{projectId:projectId});
-  const config=warehouseApiCall_('bootstrap',{projectId:projectId});
-  return {ok:true,projectId,orders:Array.isArray(remote.orders)?remote.orders:[],warehouses:config.warehouses||[],zones:config.zones||[]};
+  if(!Array.isArray(remote.orders)) throw new Error('Warehouse devolvió una lista de pedidos no válida.');
+  return {ok:true,projectId,orders:remote.orders};
 }
-// Trigger opcional: ejecutar manualmente UNA vez warehouseInstallHourlySyncTrigger_ desde Apps Script.
-function warehouseInstallHourlySyncTrigger_(){
-  const fn='warehouseSyncConfirmedOrdersScheduled_';
-  if(!ScriptApp.getProjectTriggers().some(t=>t.getHandlerFunction()===fn))ScriptApp.newTrigger(fn).timeBased().everyHours(1).create();
-  return 'Trigger horario de sincronización instalado.';
+// Instalación desde el editor, con una única cuenta operadora.
+function warehouseInstallAutomaticSync_(){
+  const triggers=ScriptApp.getProjectTriggers().filter(t=>t.getHandlerFunction()===WAREHOUSE_SYNC_HANDLER);
+  const next=ScriptApp.newTrigger(WAREHOUSE_SYNC_HANDLER).timeBased().everyMinutes(1).create();
+  triggers.forEach(t=>ScriptApp.deleteTrigger(t));
+  return next.getUniqueId();
 }
+
+function warehouseAcquireSyncLease_(props){
+  const lock=LockService.getScriptLock();
+  if(!lock.tryLock(1000)) return '';
+  try{
+    const existing=JSON.parse(props.getProperty('WAREHOUSE_SYNC_LEASE')||'null');
+    if(existing && existing.until>Date.now()) return '';
+    const token=Utilities.getUuid();
+    // La reserva supera el máximo de ejecución de Apps Script.
+    props.setProperty('WAREHOUSE_SYNC_LEASE',JSON.stringify({token,until:Date.now()+15*60*1000}));
+    return token;
+  }finally{lock.releaseLock();}
+}
+
 function warehouseSyncConfirmedOrdersScheduled_(){
-  ensurePurchaseSheet_();warehouseSyncSheet_();
-  const rows=readTable_(SHEETS.PURCHASE_REQUESTS).filter(r=>cleanKey_(r.ESTADO)==='CONFIRMADO_PROVEEDOR');
-  // Batches to stay within Apps Script execution time; later runs retry failures.
-  let count=0;
-  rows.forEach(r=>{if(count>=35)return;const result=warehouseSyncOne_(r,false);if(!result.skipped)count++;});
+  const started=Date.now(),props=PropertiesService.getScriptProperties();
+  if(props.getProperty('WAREHOUSE_AUTO_SYNC')!=='ON') return;
+  const token=warehouseAcquireSyncLease_(props);
+  if(!token) return;
+  try{
+    const lock=LockService.getScriptLock();
+    if(!lock.tryLock(2000)) return;
+    let rows;
+    try{rows=readTable_(SHEETS.PURCHASE_REQUESTS);}
+    finally{lock.releaseLock();}
+    const outbox=warehouseOutbox_(true);
+    const candidates=warehouseSyncCandidates_(rows,outbox,warehouseLegacySuccesses_());
+    let attempts=0;
+    for(const item of candidates){
+      if(attempts>=8 || Date.now()-started>45000 || props.getProperty('WAREHOUSE_AUTO_SYNC')!=='ON') break;
+      if(item.record.PROXIMO_MS>Date.now()) continue;
+      attempts++;
+      warehouseSendCandidate_(outbox,item);
+    }
+    console.info(JSON.stringify({event:'warehouse_sync_batch',candidates:candidates.length,attempts,ms:Date.now()-started}));
+  }finally{
+    const lock=LockService.getScriptLock();
+    if(lock.tryLock(1000)){
+      try{
+        const lease=JSON.parse(props.getProperty('WAREHOUSE_SYNC_LEASE')||'null');
+        if(lease?.token===token) props.deleteProperty('WAREHOUSE_SYNC_LEASE');
+      }finally{lock.releaseLock();}
+    }
+  }
 }
+
+function warehouseSendCandidate_(outbox,item){
+  const {record,order,error}=item;
+  record.ACTUALIZADO_MS=Date.now();
+  record.ERROR=error||'';
+  if(error){
+    record.ESTADO='DATOS_INVALIDOS';
+    warehouseOutboxSave_(outbox,record);
+    return;
+  }
+  const payload=JSON.stringify(order);
+  const size=40000;
+  if(payload.length>WAREHOUSE_SYNC_PAYLOAD.length*size){
+    record.ESTADO='DATOS_INVALIDOS';
+    record.ERROR='El pedido excede la capacidad del registro de sincronización.';
+    warehouseOutboxSave_(outbox,record);
+    return;
+  }
+  WAREHOUSE_SYNC_PAYLOAD.forEach((key,i)=>{
+    const part=payload.slice(i*size,(i+1)*size);
+    record[key]=part?'J:'+part:'';
+  });
+  record.INTENTOS++;
+  record.ESTADO='ENVIANDO';
+  record.PROXIMO_MS=Date.now()+Math.min(30,2**Math.min(5,record.INTENTOS-1))*60000;
+  warehouseOutboxSave_(outbox,record);
+  try{
+    const ack=warehouseApiCall_('upsertOrder',{order,sync:{revision:record.REVISION,hash:record.HASH}});
+    if(ack.requestId!==record.REQUEST_ID || ack.revision!==record.REVISION || ack.hash!==record.HASH)
+      throw new Error('Warehouse no confirmó la revisión enviada. Comprueba la versión del backend.');
+    record.ESTADO='OK';
+    record.PROXIMO_MS=0;
+    record.OPERACION=ack.operationIdHF4||'';
+    WAREHOUSE_SYNC_PAYLOAD.forEach(key=>{record[key]='';});
+  }catch(e){
+    record.ERROR=String(e.message||e).slice(0,500);
+    record.ESTADO=/^CONFLICTO_PEDIDO:/.test(record.ERROR) ? 'CONFLICTO' : 'REINTENTO';
+    if(record.ESTADO==='CONFLICTO') WAREHOUSE_SYNC_PAYLOAD.forEach(key=>{record[key]='';});
+  }
+  warehouseOutboxSave_(outbox,record);
+  console.info(JSON.stringify({event:'warehouse_order_sync',requestId:record.REQUEST_ID,
+    revision:record.REVISION,attempt:record.INTENTOS,status:record.ESTADO,operationId:record.OPERACION||''}));
+}
+
 
 
 /** Catálogo ligero. Autorizar siempre, también antes de leer la caché. */
@@ -5265,3 +5372,27 @@ function validateBusinessDateSC3_(value, label) {
   }
   return text;
 }
+
+// MDC: initial additive import; run manually from Apps Script editor.
+function importZaz091DrawingRegisterMDC() {
+ const lock=LockService.getScriptLock(); lock.waitLock(30000);
+ try {
+  drawingEnsure_(); const sh=getSheet_(SHEETS.DRAWINGS);
+  const rows=MDC_ZAZ091_DATA_; const existing=readTable_(SHEETS.DRAWINGS);
+  const known=new Set(mechanicalSubmittalsForProject_('ZAZ091').map(x=>x.technicalNumber));
+  const missing=rows.flatMap(x=>x.refs).filter(x=>!known.has(x));
+  if(missing.length) Logger.log('Submittals no encontrados: '+[...new Set(missing)].join(', '));
+  let headers=sh.getRange(1,1,1,sh.getLastColumn()).getDisplayValues()[0];
+  if(!headers.includes('DRAWING_PACKAGE')) {sh.getRange(1,headers.length+1).setValue('DRAWING_PACKAGE');headers.push('DRAWING_PACKAGE');}
+  const now=drawingNow_(); const added=[]; const skipped=[];
+  rows.forEach(x=>{
+   if(existing.some(e=>cleanKey_(e.PROYECTO_ID)==='ZAZ091' && cleanKey_(e.CODIGO)===cleanKey_(x.code))) {skipped.push(x.code);return;}
+   const id='PL-ZAZ091-MDC-'+String(added.length+1).padStart(4,'0')+'-'+Utilities.getUuid().slice(0,8);
+   const d={PLANO_ID:id,PROYECTO_ID:'ZAZ091',CODIGO:x.code,TITULO:x.title,TIPO:x.code.split('-').includes('CM')?'LEVITEC_SUBMITTAL':'ARUP_REFERENCIA',DISCIPLINA:'MECHANICAL',ZONA:x.zone,REVISION:x.revision,ESTADO:'PENDIENTE',ESTADO_CDE:x.cde,INGENIERO:x.engineer,REFERENCIA_SUBMITTAL:x.refs.join(' | '),NOTAS:x.notes,ORIGEN:'TRACKER_ZAZ091_MDC',ACTIVO:'SI',CREADO_POR:'IMPORT_MDC',FECHA_CREACION:now,MODIFICADO_POR:'IMPORT_MDC',FECHA_MODIFICACION:now,SUBMITTAL_REQUERIDO:'SI',DRAWING_PACKAGE:x.package};
+   added.push(headers.map(h=>d[h]||''));
+  });
+  if(added.length){const range=sh.getRange(sh.getLastRow()+1,1,added.length,headers.length);range.setNumberFormat('@');range.setValues(added);}
+  Logger.log(JSON.stringify({added:added.length,skipped:skipped.length}));
+ } finally {lock.releaseLock();}
+}
+const MDC_ZAZ091_DATA_ = [{"code": "ZAZ091-LVT-10-CM-DR-M-20150.1", "title": "GROUND FLOOR ADMINISTRATION SUPPLY AIR LAYOUT - DETAILS", "package": "C01 - OFFICE VENTILATION & DUCTWORK CONSTRUCTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.02"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-CM-DR-M-20151.1", "title": "GROUND FLOOR ADMINISTRATION RETURN AIR LAYOUT - DETAILS", "package": "C01 - OFFICE VENTILATION & DUCTWORK CONSTRUCTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.02"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-CM-DR-M-20209.1", "title": "PARTIAL ROOF LEVEL VENTILATION LAYOUT - ADMIN ZONE", "package": "C01 - OFFICE VENTILATION & DUCTWORK CONSTRUCTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.02"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 01 | Phase 01"}, {"code": "ZAZ091-LVT-10-CM-DR-M-20209.2", "title": "RED ZONE RISER DUCTS", "package": "C01 - OFFICE VENTILATION & DUCTWORK CONSTRUCTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.02"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 01 | Phase 01"}, {"code": "ZAZ091-LVT-10-CM-DR-M-20301", "title": "GROUND FLOOR - DAHU HALL LAYOUT - PHASE 01", "package": "C02 - DAHU HALL DUCTWORK CONSTRUCTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.03"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-CM-DR-M-20302", "title": "GROUND FLOOR - DAHU HALL LAYOUT - PHASE 02", "package": "C02 - DAHU HALL DUCTWORK CONSTRUCTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.03"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 02"}, {"code": "ZAZ091-LVT-10-CM-DR-M-20303", "title": "GROUND FLOOR - DAHU HALL LAYOUT - PHASE 03", "package": "C02 - DAHU HALL DUCTWORK CONSTRUCTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.03"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 03"}, {"code": "ZAZ091-LVT-10-CM-DR-M-20304", "title": "GROUND FLOOR - DAHU HALL LAYOUT - PHASE 04", "package": "C02 - DAHU HALL DUCTWORK CONSTRUCTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.03"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 04"}, {"code": "ZAZ091-LVT-10-CM-DR-M-20305", "title": "GROUND FLOOR - DAHU HALL LAYOUT - Phase 01", "package": "C02 - DAHU HALL DUCTWORK CONSTRUCTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.03"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-CM-DR-M-20306", "title": "GROUND FLOOR - DAHU HALL LAYOUT - PHASE 06", "package": "C02 - DAHU HALL DUCTWORK CONSTRUCTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.03"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 06"}, {"code": "ZAZ091-LVT-10-CM-DR-M-20401", "title": "GROUND FLOOR - HRU DUCTS - CATCHER ROOM 1.1", "package": "C03 - HRU DUCTWORK CONSTRUCTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.04"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-CM-DR-M-20402", "title": "GROUND FLOOR - HRU DUCTS - CATCHER ROOM 1.2", "package": "C03 - HRU DUCTWORK CONSTRUCTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.04"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-CM-DR-M-20411", "title": "GROUND FLOOR - HRU DUCTS - ELECTRICAL ROOM 1.1", "package": "C03 - HRU DUCTWORK CONSTRUCTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.04"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-CM-DR-M-20413", "title": "GROUND FLOOR - HRU DUCTS - ELECTRICAL ROOM 1.2", "package": "C03 - HRU DUCTWORK CONSTRUCTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.04"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 03"}, {"code": "ZAZ091-LVT-10-CM-DR-M-20414", "title": "GROUND FLOOR - HRU DUCTS - ELECTRICAL ROOM 1.3", "package": "C03 - HRU DUCTWORK CONSTRUCTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.04"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 04"}, {"code": "ZAZ091-LVT-10-CM-DR-M-20415", "title": "GROUND FLOOR - HRU DUCTS - ELECTRICAL ROOM 1.4", "package": "C03 - HRU DUCTWORK CONSTRUCTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.04"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-CM-DR-M-20416", "title": "GROUND FLOOR - HRU DUCTS - ELECTRICAL ROOM 1.5", "package": "C03 - HRU DUCTWORK CONSTRUCTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.04"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 06"}, {"code": "ZAZ091-LVT-10-CM-DR-M-20417", "title": "GROUND FLOOR - HRU DUCTS - ELECTRICAL ROOM 1.6", "package": "C03 - HRU DUCTWORK CONSTRUCTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.04"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 07"}, {"code": "ZAZ091-LVT-10-CM-DR-M-20500.1", "title": "REFRIGERANT AND CONDENSATE LAYOUT - CATCHER 1.1C", "package": "C04 - CRAC REFRIGERANT & CONDENSATE CONSTRUCTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.05"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-CM-DR-M-20500.2", "title": "REFRIGERANT AND CONDENSATE LAYOUT - CATCHER 1.2C", "package": "C04 - CRAC REFRIGERANT & CONDENSATE CONSTRUCTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.05"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-CM-DR-M-20501", "title": "REFRIGERANT AND CONDENSATE LAYOUT - ELEC ROOM 1.1", "package": "C04 - CRAC REFRIGERANT & CONDENSATE CONSTRUCTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.05"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-CM-DR-M-20503", "title": "REFRIGERANT AND CONDENSATE LAYOUT - ELEC ROOM 1.2", "package": "C04 - CRAC REFRIGERANT & CONDENSATE CONSTRUCTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.05"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 03"}, {"code": "ZAZ091-LVT-10-CM-DR-M-20504", "title": "REFRIGERANT AND CONDENSATE LAYOUT - ELEC ROOM 1.3", "package": "C04 - CRAC REFRIGERANT & CONDENSATE CONSTRUCTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.05"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 04"}, {"code": "ZAZ091-LVT-10-CM-DR-M-20505", "title": "REFRIGERANT AND CONDENSATE LAYOUT - ELEC ROOM 1.4", "package": "C04 - CRAC REFRIGERANT & CONDENSATE CONSTRUCTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.05"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-CM-DR-M-20506", "title": "REFRIGERANT AND CONDENSATE LAYOUT - ELEC ROOM 1.5", "package": "C04 - CRAC REFRIGERANT & CONDENSATE CONSTRUCTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.05"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 06"}, {"code": "ZAZ091-LVT-10-CM-DR-M-20507", "title": "REFRIGERANT AND CONDENSATE LAYOUT - ELEC ROOM 1.6", "package": "C04 - CRAC REFRIGERANT & CONDENSATE CONSTRUCTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.05"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 07"}, {"code": "ZAZ091-LVT-10-CM-DR-P-20109.1", "title": "GROUND FLOOR ADMINISTRATION REFRIGERANT PIPEWORK LAYOUT", "package": "C05 - OFFICE REFRIGERANT PIPEWORK CONSTRUCTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.06"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-CM-DR-P-20109.2", "title": "GROUND FLOOR ADMINISTRATION REFRIGERANT PIPEWORK LAYOUT - PATINILLO DETAIL", "package": "C05 - OFFICE REFRIGERANT PIPEWORK CONSTRUCTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.06"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-CM-DR-P-20109.3", "title": "GROUND FLOOR ADMINISTRATION INDUSTRIAL WATER LAYOUT", "package": "C06 - INDUSTRIAL WATER & TANK ZONE CONSTRUCTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.07"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-CM-DR-P-20110", "title": "GROUND FLOOR MECHANICAL PIPEWORK TANK ZONE", "package": "C06 - INDUSTRIAL WATER & TANK ZONE CONSTRUCTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.07"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-CM-DR-P-20111.1", "title": "GROUND FLOOR MECHANICAL PIPEWORK TANK ZONE INTERIOR", "package": "C06 - INDUSTRIAL WATER & TANK ZONE CONSTRUCTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.07"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-CM-DR-P-20111.2", "title": "GROUND FLOOR MECHANICAL PIPEWORK TANK ZONE INTERIOR", "package": "C06 - INDUSTRIAL WATER & TANK ZONE CONSTRUCTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.07"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-CM-DR-P-20112", "title": "GROUND FLOOR MECHANICAL PIPEWORK TANK ZONE EXTERIOR", "package": "C06 - INDUSTRIAL WATER & TANK ZONE CONSTRUCTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.07"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-CM-DR-P-20500.1", "title": "GROUND FLOOR - MECHANICAL PIPEWORK LAYOUT - CATCHER 1.1C", "package": "C07 - TECHNICAL ROOM MECHANICAL PIPEWORK CONSTRUCTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.08"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-CM-DR-P-20500.2", "title": "GROUND FLOOR - MECHANICAL PIPEWORK LAYOUT - CATCHER 1.2C", "package": "C07 - TECHNICAL ROOM MECHANICAL PIPEWORK CONSTRUCTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.08"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-CM-DR-P-20500.3", "title": "GROUND FLOOR - MECHANICAL PIPEWORK LAYOUT - HS ROOM", "package": "C07 - TECHNICAL ROOM MECHANICAL PIPEWORK CONSTRUCTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.08"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-CM-DR-P-20501", "title": "GROUND FLOOR - MECHANICAL PIPEWORK LAYOUT - ELEC ROOM 01", "package": "C07 - TECHNICAL ROOM MECHANICAL PIPEWORK CONSTRUCTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.08"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-CM-DR-P-20502", "title": "GROUND FLOOR - MECHANICAL PIPEWORK LAYOUT - ELEC ROOM 02", "package": "C07 - TECHNICAL ROOM MECHANICAL PIPEWORK CONSTRUCTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.08"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 02"}, {"code": "ZAZ091-LVT-10-CM-DR-P-20503", "title": "GROUND FLOOR - MECHANICAL PIPEWORK LAYOUT - ELEC ROOM 03", "package": "C07 - TECHNICAL ROOM MECHANICAL PIPEWORK CONSTRUCTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.08"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 03"}, {"code": "ZAZ091-LVT-10-CM-DR-P-20504", "title": "GROUND FLOOR - MECHANICAL PIPEWORK LAYOUT - ELEC ROOM 04", "package": "C07 - TECHNICAL ROOM MECHANICAL PIPEWORK CONSTRUCTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.08"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 04"}, {"code": "ZAZ091-LVT-10-CM-DR-P-20505", "title": "GROUND FLOOR - MECHANICAL PIPEWORK LAYOUT - ELEC ROOM 05", "package": "C07 - TECHNICAL ROOM MECHANICAL PIPEWORK CONSTRUCTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.08"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-CM-DR-P-20506", "title": "GROUND FLOOR - MECHANICAL PIPEWORK LAYOUT - ELEC ROOM 06", "package": "C07 - TECHNICAL ROOM MECHANICAL PIPEWORK CONSTRUCTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.08"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 06"}, {"code": "ZAZ091-LVT-10-CM-DR-M-30001.1", "title": "FUEL OIL - CONNECTIONS TO GENERATOR STANDAR TYPES", "package": "C08 - FUEL OIL GENERATOR CONNECTIONS CONSTRUCTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.09"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-CM-DR-M-30001.2", "title": "FUEL OIL - CONNECTIONS TO GENERATOR HS-ROMP12 TYPES", "package": "C08 - FUEL OIL GENERATOR CONNECTIONS CONSTRUCTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.09"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-CM-DR-M-30002.1", "title": "FUEL OIL - GENERATOR BRANCH LAYOUT", "package": "C08 - FUEL OIL GENERATOR CONNECTIONS CONSTRUCTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.09"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-CM-DR-M-30003.1", "title": "MECHANICAL EQUIPMENT - MV ROOM", "package": "C09 - MV ROOM MECHANICAL EQUIPMENT CONSTRUCTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.10"], "revision": "C01", "cde": "REVIEW", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-CM-DR-M-70007", "title": "DAIKIN ITM SCHEMATIC", "package": "C10 - DAIKIN ITM CONTROLS CONSTRUCTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.11"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "None | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-20100", "title": "OVERALL GROUND FLOOR LVENTILATION LAYOUT", "package": "P01 - DATA HALL & DAHU VENTILATION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.12"], "revision": "C00", "cde": "REVIEW", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-20101", "title": "PARTIAL GROUND FLOOR VENTILATION LAYOUT 1", "package": "P01 - DATA HALL & DAHU VENTILATION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.12"], "revision": "C00", "cde": "REVIEW", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-20102", "title": "PARTIAL GROUND FLOOR VENTILATION LAYOUT 2", "package": "P01 - DATA HALL & DAHU VENTILATION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.12"], "revision": "C00", "cde": "REVIEW", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-20103", "title": "PARTIAL GROUND FLOOR VENTILATION LAYOUT 3", "package": "P01 - DATA HALL & DAHU VENTILATION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.12"], "revision": "C00", "cde": "REVIEW", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 03"}, {"code": "ZAZ091-LVT-10-XX-DR-M-20104", "title": "PARTIAL GROUND FLOOR VENTILATION LAYOUT 4", "package": "P01 - DATA HALL & DAHU VENTILATION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.12"], "revision": "C00", "cde": "REVIEW", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 03"}, {"code": "ZAZ091-LVT-10-XX-DR-M-20105", "title": "PARTIAL GROUND FLOOR VENTILATION LAYOUT 5", "package": "P01 - DATA HALL & DAHU VENTILATION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.12"], "revision": "C00", "cde": "REVIEW", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-20106", "title": "PARTIAL GROUND FLOOR VENTILATION LAYOUT 6", "package": "P01 - DATA HALL & DAHU VENTILATION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.12"], "revision": "C00", "cde": "REVIEW", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-20107", "title": "PARTIAL GROUND FLOOR VENTILATION LAYOUT 7", "package": "P01 - DATA HALL & DAHU VENTILATION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.12"], "revision": "C00", "cde": "REVIEW", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-20108", "title": "PARTIAL GROUND FLOOR VENTILATION LAYOUT 8", "package": "P01 - DATA HALL & DAHU VENTILATION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.12"], "revision": "C00", "cde": "REVIEW", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-20200", "title": "OVERALL ROOF LEVEL VENTILATION LAYOUT", "package": "P01 - DATA HALL & DAHU VENTILATION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.12"], "revision": "C00", "cde": "REVIEW", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 01 | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-20201", "title": "PARTIAL ROOF LEVEL VENTILATION LAYOUT 1", "package": "P01 - DATA HALL & DAHU VENTILATION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.12"], "revision": "C00", "cde": "REVIEW", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 01 | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-20202", "title": "PARTIAL ROOF LEVEL VENTILATION LAYOUT 2", "package": "P01 - DATA HALL & DAHU VENTILATION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.12"], "revision": "C00", "cde": "REVIEW", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 01 | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-20203", "title": "PARTIAL ROOF LEVEL VENTILATION LAYOUT 3", "package": "P01 - DATA HALL & DAHU VENTILATION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.12"], "revision": "C00", "cde": "REVIEW", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 01 | Phase 03"}, {"code": "ZAZ091-LVT-10-XX-DR-M-20204", "title": "PARTIAL ROOF LEVEL VENTILATION LAYOUT 4", "package": "P01 - DATA HALL & DAHU VENTILATION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.12"], "revision": "C00", "cde": "REVIEW", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 01 | Phase 03"}, {"code": "ZAZ091-LVT-10-XX-DR-M-20205", "title": "PARTIAL ROOF LEVEL VENTILATION LAYOUT 5", "package": "P01 - DATA HALL & DAHU VENTILATION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.12"], "revision": "C00", "cde": "REVIEW", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 01 | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-20206", "title": "PARTIAL ROOF LEVEL VENTILATION LAYOUT 6", "package": "P01 - DATA HALL & DAHU VENTILATION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.12"], "revision": "C00", "cde": "REVIEW", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 01 | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-20207", "title": "PARTIAL ROOF LEVEL VENTILATION LAYOUT 7", "package": "P01 - DATA HALL & DAHU VENTILATION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.12"], "revision": "C00", "cde": "REVIEW", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 01 | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-20208", "title": "PARTIAL ROOF LEVEL VENTILATION LAYOUT 8", "package": "P01 - DATA HALL & DAHU VENTILATION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.12"], "revision": "C00", "cde": "REVIEW", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 01 | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-50000", "title": "DATA HALL SECTIONS & DETAILS SHEET 1", "package": "P01 - DATA HALL & DAHU VENTILATION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.12"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "None | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-50001", "title": "DATA HALL SECTIONS & DETAILS SHEET 2", "package": "P01 - DATA HALL & DAHU VENTILATION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.12"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "None | Phase 01"}, {"code": "ZAZ091-CAF-10-XX-DR-M-60004", "title": "STANDARD MECHANICAL DETAILS - ROOF EXTRACT FANS", "package": "P01 - DATA HALL & DAHU VENTILATION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.12"], "revision": "", "cde": "¿¿??", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "None | Phase 01"}, {"code": "ZAZ091-CAF-10-XX-DR-M-60005", "title": "DAHU GENERAL ARRANGEMENT DRAWING", "package": "P01 - DATA HALL & DAHU VENTILATION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.12"], "revision": "", "cde": "¿¿??", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "None | Phase 01"}, {"code": "ZAZ091-CAF-10-XX-DR-M-60015", "title": "GROUND FLOOR PRESSURE PROFILE LAYOUT", "package": "P01 - DATA HALL & DAHU VENTILATION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.12"], "revision": "", "cde": "¿¿??", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "None | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-70000", "title": "DATA HALL DAHU SCHEMATIC", "package": "P01 - DATA HALL & DAHU VENTILATION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.12"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "None | Phase 09"}, {"code": "ZAZ091-LVT-10-XX-DR-M-70001", "title": "DATA HALL VENTILATION SCHEMATIC GROUND FLOOR SHEET 1", "package": "P01 - DATA HALL & DAHU VENTILATION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.12"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "None | Phase 08"}, {"code": "ZAZ091-LVT-10-XX-DR-M-70002", "title": "DATA HALL VENTILATION SCHEMATIC GROUND FLOOR SHEET 2", "package": "P01 - DATA HALL & DAHU VENTILATION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.12"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "None | Phase 07"}, {"code": "ZAZ091-LVT-10-XX-DR-M-70003", "title": "DATA HALL VENTILATION SCHEMATIC GROUND FLOOR SHEET 3", "package": "P01 - DATA HALL & DAHU VENTILATION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.12"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "None | Phase 06"}, {"code": "ZAZ091-LVT-10-XX-DR-M-70004", "title": "DATA HALL VENTILATION SCHEMATIC GROUND FLOOR SHEET 4", "package": "P01 - DATA HALL & DAHU VENTILATION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.12"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "None | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-20109", "title": "GROUND FLOOR ADMINISTRATION AREA DUCTWORK", "package": "P02 - OFFICE VENTILATION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.13", "ZAZ091-CAF-10-XX-SU-M-0005.23"], "revision": "C00", "cde": "REVIEW", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-20150", "title": "GROUND FLOOR ADMINISTRATION SUPPLY AIR LAYOUT", "package": "P02 - OFFICE VENTILATION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.13", "ZAZ091-CAF-10-XX-SU-M-0005.23"], "revision": "C01", "cde": "REVIEW", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-20151", "title": "GROUND FLOOR ADMINISTRATION RETURN AIR LAYOUT", "package": "P02 - OFFICE VENTILATION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.13", "ZAZ091-CAF-10-XX-SU-M-0005.23"], "revision": "C00", "cde": "REVIEW", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-20209", "title": "ROOF LEVEL ADMINISTRATION AREA DUCTWORK", "package": "P02 - OFFICE VENTILATION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.13"], "revision": "C00", "cde": "REVIEW", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 01 | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-30003", "title": "MECHANICAL SERVICES MV ROOM", "package": "P03 - ELECTRICAL ROOMS & MV HVAC DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.14"], "revision": "C00", "cde": "REVIEW", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-50002", "title": "ELECTRICAL ROOM SECTIONS & DETAILS", "package": "P03 - ELECTRICAL ROOMS & MV HVAC DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.14"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "None | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-70005", "title": "ELECTRICAL ROOM HVAC SCHEMATIC", "package": "P03 - ELECTRICAL ROOMS & MV HVAC DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.14"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "None | Phase 01"}, {"code": "ZAZ091-CAF-10-XX-DR-M-60006", "title": "HOT AISLE RACK CONTAINMENT DETAILS 1", "package": "P04 - HOT AISLE CONTAINMENT DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.15"], "revision": "", "cde": "¿¿??", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "None | Phase 01"}, {"code": "ZAZ091-CAF-10-XX-DR-M-60007", "title": "HOT AISLE RACK CONTAINMENT DETAILS 2", "package": "P04 - HOT AISLE CONTAINMENT DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.15"], "revision": "", "cde": "¿¿??", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "None | Phase 01"}, {"code": "ZAZ091-CAF-10-XX-DR-M-60008", "title": "HOT AISLE RACK CONTAINMENT DETAILS 3", "package": "P04 - HOT AISLE CONTAINMENT DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.15"], "revision": "", "cde": "¿¿??", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "None | Phase 01"}, {"code": "ZAZ091-CAF-10-XX-DR-M-60009", "title": "HOT AISLE RACK CONTAINMENT DETAILS 4", "package": "P04 - HOT AISLE CONTAINMENT DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.15"], "revision": "", "cde": "¿¿??", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "None | Phase 01"}, {"code": "ZAZ091-CAF-10-XX-DR-M-60010", "title": "HOT AISLE RACK CONTAINMENT DETAILS 5", "package": "P04 - HOT AISLE CONTAINMENT DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.15"], "revision": "", "cde": "¿¿??", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "None | Phase 01"}, {"code": "ZAZ091-CAF-10-XX-DR-M-60011", "title": "HOT AISLE RACK CONTAINMENT DETAILS 6", "package": "P04 - HOT AISLE CONTAINMENT DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.15"], "revision": "", "cde": "¿¿??", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "None | Phase 01"}, {"code": "ZAZ091-LVT-00-XX-DR-M-00000", "title": "COVER SHEET MECHANICAL SERVICES", "package": "P05 - GENERAL MECHANICAL DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.16"], "revision": "", "cde": "¿¿??", "engineer": "Sergio Chinestra", "zone": "SITE", "notes": "None"}, {"code": "ZAZ091-LVT-00-XX-DR-M-00001", "title": "LEGEND OF MECHANICAL SYMBOLS", "package": "P05 - GENERAL MECHANICAL DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.16"], "revision": "", "cde": "¿¿??", "engineer": "Sergio Chinestra", "zone": "SITE", "notes": "None"}, {"code": "ZAZ091-CAF-10-XX-DR-M-60000", "title": "STANDARD MECHANICAL DETAILS SHEET 1", "package": "P05 - GENERAL MECHANICAL DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.16"], "revision": "", "cde": "¿¿??", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "None | Phase 01"}, {"code": "ZAZ091-CAF-10-XX-DR-M-60001", "title": "STANDARD MECHANICAL DETAILS SHEET 2", "package": "P05 - GENERAL MECHANICAL DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.16"], "revision": "", "cde": "¿¿??", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "None | Phase 01"}, {"code": "ZAZ091-CAF-10-XX-DR-M-60002", "title": "STANDARD MECHANICAL DETAILS SHEET 3", "package": "P05 - GENERAL MECHANICAL DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.16"], "revision": "", "cde": "¿¿??", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "None | Phase 01"}, {"code": "ZAZ091-CAF-10-XX-DR-M-60012", "title": "STANDARD MECHANICAL DETAILS SHEET ROOF PRO SYSTEM", "package": "P05 - GENERAL MECHANICAL DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.16"], "revision": "", "cde": "¿¿??", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "None | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-21100", "title": "OVERALL GROUND FLOOR LIQUID COOLING PIPEWORK LAYOUT", "package": "P06 - LIQUID COOLING DISTRIBUTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.17"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-21101", "title": "PARTIAL GROUND FLOOR LIQUID COOLING PIPEWORK LAYOUT 1", "package": "P06 - LIQUID COOLING DISTRIBUTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.17"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-21103", "title": "PARTIAL GROUND FLOOR LIQUID COOLING PIPEWORK LAYOUT 3", "package": "P06 - LIQUID COOLING DISTRIBUTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.17"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-21107", "title": "PARTIAL GROUND FLOOR LIQUID COOLING PIPEWORK LAYOUT 7", "package": "P06 - LIQUID COOLING DISTRIBUTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.17"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 08"}, {"code": "ZAZ091-LVT-10-XX-DR-M-24100", "title": "OVERALL GROUND FLOOR LIQUID COOLING INSTRUMENTATION LAYOUT", "package": "P06 - LIQUID COOLING DISTRIBUTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.17"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-24101", "title": "PARTIAL GROUND FLOOR LIQUID COOLING INSTRUMENTATION LAYOUT 1", "package": "P06 - LIQUID COOLING DISTRIBUTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.17"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-24103", "title": "PARTIAL GROUND FLOOR LIQUID COOLING INSTRUMENTATION LAYOUT 3", "package": "P06 - LIQUID COOLING DISTRIBUTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.17"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-24107", "title": "PARTIAL GROUND FLOOR LIQUID COOLING INSTRUMENTATION LAYOUT 7", "package": "P06 - LIQUID COOLING DISTRIBUTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.17"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-35001", "title": "MECHANICAL IRHX PIPING COMPOSITE ENLARGED PLANS, SECTIONS & 3D ISOMETRIC VIEW SHEET 1", "package": "P06 - LIQUID COOLING DISTRIBUTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.17"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-35002", "title": "MECHANICAL IRHX PIPING COMPOSITE ENLARGED PLANS, SECTIONS & 3D ISOMETRIC VIEW SHEET 2", "package": "P06 - LIQUID COOLING DISTRIBUTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.17"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-35003", "title": "MECHANICAL IRHX PIPING COMPOSITE ENLARGED PLANS, SECTIONS & 3D ISOMETRIC VIEW SHEET 3", "package": "P06 - LIQUID COOLING DISTRIBUTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.17"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-35100", "title": "LIQUID COOLING SFN ARRANGEMENT - SFN-V1.2-C1", "package": "P06 - LIQUID COOLING DISTRIBUTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.17"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-35110", "title": "LIQUID COOLING SFN ARRANGEMENT - SFN-V1.2-C2", "package": "P06 - LIQUID COOLING DISTRIBUTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.17"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-35120", "title": "LIQUID COOLING SFN ARRANGEMENT - SFN-V1.2-C3", "package": "P06 - LIQUID COOLING DISTRIBUTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.17"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-35130", "title": "LIQUID COOLING SFN ARRANGEMENT - SFN-V1.2-C4", "package": "P06 - LIQUID COOLING DISTRIBUTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.17"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-35140", "title": "LIQUID COOLING SFN ARRANGEMENT - SFN-V1.2-C5", "package": "P06 - LIQUID COOLING DISTRIBUTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.17"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-60200", "title": "LIQUID COOLINGDETAILS SHEET 1", "package": "P06 - LIQUID COOLING DISTRIBUTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.17"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "None | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-60210", "title": "LIQUID COOLINGDETAILS SHEET 2", "package": "P06 - LIQUID COOLING DISTRIBUTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.17"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "None | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-70060", "title": "MECHANICAL IRHX SCHEMATIC FLOW DIAGRAM GROUND FLOOR SHEET 1", "package": "P06 - LIQUID COOLING DISTRIBUTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.17"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "None | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-70070", "title": "MECHANICAL IRHX SCHEMATIC FLOW DIAGRAM GROUND FLOOR SHEET 2", "package": "P06 - LIQUID COOLING DISTRIBUTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.17"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "None | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-90080", "title": "LOQUID COOLING EQUIPMENT SCHEDULES SHEET 1", "package": "P06 - LIQUID COOLING DISTRIBUTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.17"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "None | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-90090", "title": "LOQUID COOLING EQUIPMENT SCHEDULES SHEET 2", "package": "P06 - LIQUID COOLING DISTRIBUTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.17"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "None | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-90100", "title": "LOQUID COOLING EQUIPMENT SCHEDULES SHEET 3", "package": "P06 - LIQUID COOLING DISTRIBUTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.17"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "None | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-60050", "title": "LIQUID COOLING HOT AISLE RACK CONTAINMENT DETAILS SHEET 1 (1/2)", "package": "P07 - LIQUID COOLING CONTAINMENT DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.18"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "None | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-60051", "title": "LIQUID COOLING HOT AISLE RACK CONTAINMENT DETAILS SHEET 1 (2/2)", "package": "P07 - LIQUID COOLING CONTAINMENT DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.18"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "None | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-60060", "title": "LIQUID COOLING HOT AISLE RACK CONTAINMENT DETAILS SHEET 2 (1/2)", "package": "P07 - LIQUID COOLING CONTAINMENT DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.18"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "None | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-60061", "title": "LIQUID COOLING HOT AISLE RACK CONTAINMENT DETAILS SHEET 2 (2/2)", "package": "P07 - LIQUID COOLING CONTAINMENT DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.18"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "None | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-60070", "title": "LIQUID COOLING HOT AISLE RACK CONTAINMENT DETAILS SHEET 3 (1/2)", "package": "P07 - LIQUID COOLING CONTAINMENT DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.18"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "None | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-60071", "title": "LIQUID COOLING HOT AISLE RACK CONTAINMENT DETAILS SHEET 3 (2/2)", "package": "P07 - LIQUID COOLING CONTAINMENT DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.18"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "None | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-23100", "title": "OVERALL GROUND FLOOR INSTRUMENTATION LAYOUT", "package": "P08 - BMS & MECHANICAL INSTRUMENTATION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.19"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-23101", "title": "PARTIAL GROUND FLOOR INSTRUMENTATION LAYOUT 1", "package": "P08 - BMS & MECHANICAL INSTRUMENTATION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.19"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-23102", "title": "PARTIAL GROUND FLOOR INSTRUMENTATION LAYOUT 2", "package": "P08 - BMS & MECHANICAL INSTRUMENTATION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.19"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-23103", "title": "PARTIAL GROUND FLOOR INSTRUMENTATION LAYOUT 3", "package": "P08 - BMS & MECHANICAL INSTRUMENTATION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.19"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 03"}, {"code": "ZAZ091-LVT-10-XX-DR-M-23104", "title": "PARTIAL GROUND FLOOR INSTRUMENTATION LAYOUT 4", "package": "P08 - BMS & MECHANICAL INSTRUMENTATION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.19"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 03"}, {"code": "ZAZ091-LVT-10-XX-DR-M-23105", "title": "PARTIAL GROUND FLOOR INSTRUMENTATION LAYOUT 5", "package": "P08 - BMS & MECHANICAL INSTRUMENTATION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.19"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-23106", "title": "PARTIAL GROUND FLOOR INSTRUMENTATION LAYOUT 6", "package": "P08 - BMS & MECHANICAL INSTRUMENTATION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.19"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-23107", "title": "PARTIAL GROUND FLOOR INSTRUMENTATION LAYOUT 7", "package": "P08 - BMS & MECHANICAL INSTRUMENTATION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.19"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-23108", "title": "PARTIAL GROUND FLOOR INSTRUMENTATION LAYOUT 8", "package": "P08 - BMS & MECHANICAL INSTRUMENTATION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.19"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-23200", "title": "OVERALL ROOF LAYOUT INSTRUMENTATION LAYOUT", "package": "P08 - BMS & MECHANICAL INSTRUMENTATION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.19"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 01 | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-50006", "title": "BMS PANEL SECTIONS", "package": "P08 - BMS & MECHANICAL INSTRUMENTATION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.19"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "None | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-70016", "title": "BMS NETWORK TOPOLOGY", "package": "P08 - BMS & MECHANICAL INSTRUMENTATION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.19"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "None | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-70017", "title": "BMS WIRING DIAGRAM", "package": "P08 - BMS & MECHANICAL INSTRUMENTATION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.19"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "None | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-70018", "title": "BMS PRESSURE REFERENCE PIPEWORK P&ID", "package": "P08 - BMS & MECHANICAL INSTRUMENTATION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.19"], "revision": "C00", "cde": "REVIEW", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "None | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-90008", "title": "BMS EQUIPMENT SCHEDULE", "package": "P08 - BMS & MECHANICAL INSTRUMENTATION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.19"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "None | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-30001", "title": "FUEL OIL DISTRIBUTION FLOOR PLANS AND SECTIONS", "package": "P09 - FUEL OIL SYSTEM DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.20"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-30002", "title": "FUEL OIL DISTRIBUTION LAYOUT ", "package": "P09 - FUEL OIL SYSTEM DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.20"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-70013", "title": "DIESEL STORAGE SCHEMATIC SHEET 1", "package": "P09 - FUEL OIL SYSTEM DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.20"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "None | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-70014", "title": "DIESEL STORAGE SCHEMATIC SHEET 2", "package": "P09 - FUEL OIL SYSTEM DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.20"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "None | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-70015", "title": "DIESEL DISTRIBUTION SCHEMATIC", "package": "P09 - FUEL OIL SYSTEM DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.20"], "revision": "C00", "cde": "REVIEW", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "None | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-50004", "title": "INDUSTRIAL WATER STORAGE & PUMPHOUSE AREA", "package": "P10 - INDUSTRIAL WATER DISTRIBUTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.21"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "None | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-P-70000", "title": "INDUSTRIAL WATER STORAGE AND PUMPING AREA", "package": "P10 - INDUSTRIAL WATER DISTRIBUTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.21"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "None | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-P-70002", "title": "INDUSTRIAL WATER DISTRIBUTION SCHEMATIC (BUILDING)", "package": "P10 - INDUSTRIAL WATER DISTRIBUTION DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.21"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "None | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-P-24113", "title": "OFFICE AREA - DOMESTIC WATER SERVICES PART PLANS GROUND FLOOR", "package": "P11 - DOMESTIC WATER DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.22"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-P-24200", "title": "OVERALL ROOF LEVEL DOMESTIC WATER SERVICES LAYOUT", "package": "P11 - DOMESTIC WATER DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.22"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 01 | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-P-70003", "title": "DOMESTIC WATER DISTRIBUTION SCHEMATIC (BUILDING)", "package": "P11 - DOMESTIC WATER DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.22"], "revision": "C00", "cde": "REVIEW", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "None | Phase 01"}, {"code": "ZAZ091-CAF-10-XX-DR-M-50005", "title": "TYPICAL TOILET CORE DETAILS", "package": "P12 - SOILS & WASTE WATER DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.23"], "revision": "", "cde": "¿¿??", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "None | Phase 01"}, {"code": "ZAZ091-CAF-10-XX-DR-P-25100", "title": "OVERALL GROUND FLOOR SOILS & WASTE WATER LAYOUT", "package": "P12 - SOILS & WASTE WATER DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.23"], "revision": "", "cde": "¿¿??", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-P-25101", "title": "PARTIAL GROUND FLOOR SOILS & WASTE WATER LAYOUT 01", "package": "P12 - SOILS & WASTE WATER DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.23"], "revision": "", "cde": "¿¿??", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-P-25102", "title": "PARTIAL GROUND FLOOR SOILS & WASTE WATER LAYOUT 02", "package": "P12 - SOILS & WASTE WATER DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.23"], "revision": "", "cde": "¿¿??", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-P-25103", "title": "PARTIAL GROUND FLOOR SOILS & WASTE WATER LAYOUT 03", "package": "P12 - SOILS & WASTE WATER DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.23"], "revision": "", "cde": "¿¿??", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 03"}, {"code": "ZAZ091-LVT-10-XX-DR-P-25104", "title": "PARTIAL GROUND FLOOR SOILS & WASTE WATER LAYOUT 04", "package": "P12 - SOILS & WASTE WATER DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.23"], "revision": "", "cde": "¿¿??", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 03"}, {"code": "ZAZ091-CAF-10-XX-DR-P-25105", "title": "PARTIAL GROUND FLOOR SOILS & WASTE WATER LAYOUT 05", "package": "P12 - SOILS & WASTE WATER DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.23"], "revision": "", "cde": "¿¿??", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-CAF-10-XX-DR-P-25106", "title": "PARTIAL GROUND FLOOR SOILS & WASTE WATER LAYOUT 06", "package": "P12 - SOILS & WASTE WATER DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.23"], "revision": "", "cde": "¿¿??", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-CAF-10-XX-DR-P-25107", "title": "PARTIAL GROUND FLOOR SOILS & WASTE WATER LAYOUT 07", "package": "P12 - SOILS & WASTE WATER DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.23"], "revision": "", "cde": "¿¿??", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-CAF-10-XX-DR-P-25108", "title": "PARTIAL GROUND FLOOR SOILS & WASTE WATER LAYOUT 08", "package": "P12 - SOILS & WASTE WATER DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.23"], "revision": "", "cde": "¿¿??", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-CAF-10-XX-DR-P-25109", "title": "OFFICE AREA - SOILS & WASTE WATER DRAINAGE PART PLANS GROUND FLOOR", "package": "P12 - SOILS & WASTE WATER DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.23"], "revision": "", "cde": "¿¿??", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-P-25200", "title": "OVERALL ROOF PLAN SOILS & WASTE WATER LAYOUT", "package": "P12 - SOILS & WASTE WATER DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.23"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 01 | Phase 01"}, {"code": "ZAZ091-CAF-10-XX-DR-P-70004", "title": "SOILS AND WASTE WATER SERVICES SCHEMATIC", "package": "P12 - SOILS & WASTE WATER DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.23"], "revision": "", "cde": "¿¿??", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "None | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-P-90000", "title": "PLUMBING EQUIPMENT SCHEDULE", "package": "P12 - SOILS & WASTE WATER DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.23"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "None | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-70019", "title": "REFRIGERANT DISTRIBUTION SCHEMATIC", "package": "P13 - OFFICE REFRIGERANT PIPEWORK DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.24"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "None | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-P-20109", "title": "GROUND FLOOR ADMINISTRATION MECHANICAL PIPEWORK LAYOUT", "package": "P13 - OFFICE REFRIGERANT PIPEWORK DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.24"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-P-20209", "title": "ROOF LEVEL ADMINISTRATION MECHANICAL PIPEWORK LAYOUT", "package": "P13 - OFFICE REFRIGERANT PIPEWORK DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.24"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 01 | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-P-20100", "title": "OVERALL GROUND FLOOR MECHANICAL PIPEWORK LAYOUT", "package": "P14 - GENERAL MECHANICAL PIPEWORK DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.25"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-P-20101", "title": "PARTIAL GROUND FLOOR MECHANICAL PIPEWORK LAYOUT 1", "package": "P14 - GENERAL MECHANICAL PIPEWORK DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.25"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-P-20102", "title": "PARTIAL GROUND FLOOR MECHANICAL PIPEWORK LAYOUT 2", "package": "P14 - GENERAL MECHANICAL PIPEWORK DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.25"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-P-20103", "title": "PARTIAL GROUND FLOOR MECHANICAL PIPEWORK LAYOUT 3", "package": "P14 - GENERAL MECHANICAL PIPEWORK DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.25"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 03 | DUPLICADO FILA 176: {\"code\": \"ZAZ091-LVT-10-XX-DR-P-20103\", \"title\": \"PARTIAL GROUND FLOOR MECHANICAL PIPEWORK LAYOUT 3\", \"package\": \"P14 - GENERAL MECHANICAL PIPEWORK DRAWINGS\", \"refs\": [\"ZAZ091-CAF-10-01-SU-M-0009.25\"], \"revision\": \"\", \"cde\": \"\", \"engineer\": \"Sergio Chinestra\", \"zone\": \"BUILDING\", \"notes\": \"Level 00 | Phase 01\"}"}, {"code": "ZAZ091-LVT-10-XX-DR-P-20104", "title": "PARTIAL GROUND FLOOR MECHANICAL PIPEWORK LAYOUT 4", "package": "P14 - GENERAL MECHANICAL PIPEWORK DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.25"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 03 | DUPLICADO FILA 177: {\"code\": \"ZAZ091-LVT-10-XX-DR-P-20104\", \"title\": \"PARTIAL GROUND FLOOR MECHANICAL PIPEWORK LAYOUT 4\", \"package\": \"P14 - GENERAL MECHANICAL PIPEWORK DRAWINGS\", \"refs\": [\"ZAZ091-CAF-10-01-SU-M-0009.25\"], \"revision\": \"\", \"cde\": \"\", \"engineer\": \"Sergio Chinestra\", \"zone\": \"BUILDING\", \"notes\": \"Level 00 | Phase 01\"}"}, {"code": "ZAZ091-LVT-10-XX-DR-P-20105", "title": "PARTIAL GROUND FLOOR MECHANICAL PIPEWORK LAYOUT 5", "package": "P14 - GENERAL MECHANICAL PIPEWORK DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.25"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-P-20106", "title": "PARTIAL GROUND FLOOR MECHANICAL PIPEWORK LAYOUT 6", "package": "P14 - GENERAL MECHANICAL PIPEWORK DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.25"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-P-20107", "title": "PARTIAL GROUND FLOOR MECHANICAL PIPEWORK LAYOUT 7", "package": "P14 - GENERAL MECHANICAL PIPEWORK DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.25"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-P-20108", "title": "PARTIAL GROUND FLOOR MECHANICAL PIPEWORK LAYOUT 8", "package": "P14 - GENERAL MECHANICAL PIPEWORK DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.25"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 00 | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-P-20200", "title": "OVERALL ROOF LEVEL MECHANICAL PIPEWORK LAYOUT", "package": "P14 - GENERAL MECHANICAL PIPEWORK DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.25"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "Level 01 | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-50003", "title": "ROOF LEVEL SECTIONS & DETAILS", "package": "P15 - MECHANICAL EQUIPMENT & ACOUSTICS DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.26"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "None | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-90000", "title": "MECHANICAL EQUIPMENT SCHEDULE SHEET 1", "package": "P15 - MECHANICAL EQUIPMENT & ACOUSTICS DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.26"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "None | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-90001", "title": "MECHANICAL EQUIPMENT SCHEDULE SHEET 2", "package": "P15 - MECHANICAL EQUIPMENT & ACOUSTICS DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.26"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "None | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-90002", "title": "MECHANICAL EQUIPMENT SCHEDULE SHEET 3", "package": "P15 - MECHANICAL EQUIPMENT & ACOUSTICS DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.26"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "None | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-90003", "title": "MECHANICAL EQUIPMENT SCHEDULE SHEET 4", "package": "P15 - MECHANICAL EQUIPMENT & ACOUSTICS DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.26"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "None | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-90004", "title": "MECHANICAL EQUIPMENT SCHEDULE SHEET 5", "package": "P15 - MECHANICAL EQUIPMENT & ACOUSTICS DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.26"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "None | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-90005", "title": "MECHANICAL EQUIPMENT SCHEDULE SHEET 6", "package": "P15 - MECHANICAL EQUIPMENT & ACOUSTICS DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.26"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "None | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-90006", "title": "MECHANICAL EQUIPMENT SCHEDULE SHEET 7", "package": "P15 - MECHANICAL EQUIPMENT & ACOUSTICS DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.26"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "None | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-90007", "title": "MECHANICAL EQUIPMENT SCHEDULE SHEET 8", "package": "P15 - MECHANICAL EQUIPMENT & ACOUSTICS DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.26"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "None | Phase 01"}, {"code": "ZAZ091-LVT-10-XX-DR-M-90009", "title": "NOISE EMISSION SCHEDULE", "package": "P15 - MECHANICAL EQUIPMENT & ACOUSTICS DRAWINGS", "refs": ["ZAZ091-CAF-10-01-SU-M-0009.26"], "revision": "", "cde": "", "engineer": "Sergio Chinestra", "zone": "BUILDING", "notes": "None | Phase 01"}];

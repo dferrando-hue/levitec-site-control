@@ -1575,6 +1575,8 @@ function renderMechanicalSubmittals() {
       openMechanicalSubmittalModal(item);
     });
 
+    const linked=(state.mechanical.drawings||[]).filter(x=>(x.submittalRef||'').split(/\s*\|\s*/).includes(item.technicalNumber));
+    if(linked.length){const details=document.createElement('details');const summary=document.createElement('summary');summary.textContent=linked.length+' planos asociados';details.appendChild(summary);linked.forEach(x=>{const b=document.createElement('button');b.type='button';b.className='btn btn-secondary btn-sm';b.textContent=x.code+' · Rev. '+(x.revision||'—');b.title=x.title;b.addEventListener('click',()=>openDrawingModal(x));details.appendChild(b);});tr.cells[0].appendChild(details);}
     el.mechanicalSubmittalBody.appendChild(tr);
   });
 }
@@ -5170,7 +5172,7 @@ function setMechanicalTab(tab) {
   document.querySelectorAll('[data-mech-panel]').forEach(x=>x.classList.toggle('hidden',x.dataset.mechPanel!==tab));
   // La información general pertenece ahora a Hitos constructivos.
   el.newMechanicalSubmittalBtn.classList.toggle('hidden',tab!=='submittals'||!state.mechanical.canEdit);
-  if((tab==='drawings'||tab==='milestones'||tab==='pending') && !state.mechanical.drawingsLoaded && state.currentProject && !state.mechanical.drawingsLoading)
+  if((tab==='drawings'||tab==='milestones'||tab==='pending'||tab==='submittals') && !state.mechanical.drawingsLoaded && state.currentProject && !state.mechanical.drawingsLoading)
     { state.mechanical.drawingsLoading=true; postToBackend('mechanicalDrawingList',{projectId:state.currentProject.id}); }
   if(tab==='pending') renderMyDrawingPending();
 }
@@ -5183,7 +5185,7 @@ function handleDrawingList(payload) {
   m.drawings=payload.drawings||[];m.drawingLinks=payload.links||[];m.drawingHistory=[];
   m.drawingCanEdit=!!payload.canEdit;m.drawingCanValidate=!!payload.canValidate;m.drawingsLoaded=true;
   document.getElementById('mechNewDrawing').classList.toggle('hidden',!m.drawingCanEdit);
-  renderDrawingOverview();renderDrawings();renderMyDrawingPending();
+  renderDrawingOverview();renderDrawings();renderMyDrawingPending();renderMechanicalSubmittals();
   if(state.mechanical.milestones.length) renderMechanicalReadiness();
 }
 function handleDrawingHistory(payload) {
@@ -5237,11 +5239,15 @@ function renderDrawings() {
   const status=document.getElementById('mechDrawingStatus').value;
   const options=document.getElementById('mechDrawingStatus');
   if(options.options.length===1) Object.entries(DRAWING_STATUS_LABELS).forEach(([k,v])=>options.add(new Option(v,k)));
+  let pkg=document.getElementById('mdcPackageFilter');
+  if(!pkg){pkg=document.createElement('select');pkg.id='mdcPackageFilter';pkg.setAttribute('aria-label','Paquete de planos');document.getElementById('mechDrawingSearch').after(pkg);pkg.addEventListener('change',renderDrawings);}
+  const prevPkg=pkg.value;pkg.replaceChildren(new Option('Todos los paquetes',''));
+  [...new Set(m.drawings.map(x=>x.drawingPackage).filter(Boolean))].sort().forEach(x=>pkg.add(new Option(x,x)));pkg.value=prevPkg;
   const priority=drawingPriorityMap();
   const linkedCounts=new Map();
   for(const l of m.drawingLinks) linkedCounts.set(l.drawingId,(linkedCounts.get(l.drawingId)||0)+1);
-  const filtered=m.drawings.filter(x=>(!status||x.status===status)&&
-    (!search||[x.code,x.title,x.zone,x.draughtsman,x.engineer].join(' ').toLowerCase().includes(search)))
+  const filtered=m.drawings.filter(x=>(!pkg.value||x.drawingPackage===pkg.value)&&(!status||x.status===status)&&
+    (!search||[x.code,x.title,x.zone,x.draughtsman,x.engineer,x.submittalRef,x.drawingPackage].join(' ').toLowerCase().includes(search)))
     .sort((a,b)=>{
       const pa=priority.get(a.id),pb=priority.get(b.id);
       if(!!pa!==!!pb) return pa?-1:1;
@@ -5252,13 +5258,13 @@ function renderDrawings() {
   document.getElementById('mechDrawingRows').innerHTML=filtered.map(x=>{
     const milestone=priority.get(x.id),linked=linkedCounts.get(x.id)||0;
     const type=x.type==='ARUP_REFERENCIA'?'ARUP · Original XX':x.submittalRequired==='SI'?'Levitec CM · Submittal':'Levitec CM · Instalación';
-    return `<tr><td><strong>${esc(x.code)}</strong><br><small>${esc(x.title)}</small><br><small>${esc(type)}</small></td>
+    return `<tr><td><strong>${esc(x.code)}</strong><br><small>${esc(x.title)}</small><br><small>${esc(type)}</small><br><small>${esc(x.drawingPackage||'')}</small><br><small>${esc(x.submittalRef||'')}</small></td>
     <td>${esc(x.revision||'—')}</td><td>${esc(DRAWING_STATUS_LABELS[x.status]||x.status||'—')}</td>
     <td>${esc(x.draughtsman||'—')}</td><td>${esc(x.engineer||'—')}</td>
     <td>${esc(x.deadline||'—')}</td><td>${milestone?`<strong>${esc(milestone.title)}</strong><br><small>${esc(milestone.date||'Sin fecha')} · ${linked} hito(s)</small>`:'<span class="muted">Sin hito asociado</span>'}</td>
     <td><button type="button" class="btn btn-secondary btn-sm mech-drawing-action" data-drawing-id="${esc(x.id)}">Ver / editar</button></td></tr>`;
   }).join('');
-  document.getElementById('mechDrawingEmpty').textContent=filtered.length?'':m.drawingsLoaded?(m.drawings.length?'No hay planos que coincidan con los filtros.':'No hay planos importados para este proyecto. ZAZ091 está pendiente de recibir el tracker verificado; puedes crear planos nuevos manualmente.'):'Cargando…';
+  document.getElementById('mechDrawingEmpty').textContent=filtered.length?'':m.drawingsLoaded?(m.drawings.length?'No hay planos que coincidan con los filtros.':'No hay planos importados para este proyecto. Puedes crear planos nuevos manualmente.'):'Cargando…';
   document.querySelectorAll('[data-drawing-id]').forEach(btn=>btn.addEventListener('click',()=>openDrawingModal(m.drawings.find(x=>x.id===btn.dataset.drawingId))));
 }
 function renderMyDrawingPending() {
