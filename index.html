@@ -529,7 +529,6 @@
       <h1>Planificación y Deliveries</h1>
       <p id="deliveriesProjectSubtitle" class="muted"></p>
     </div>
-    <button id="exportDeliveryPlanBtn" class="btn btn-secondary" type="button">Exportar plan</button><span id="exportDeliveryPlanStatus" role="status" aria-live="polite" class="muted"></span>
     <button id="newSubcontractBtn" class="btn btn-primary" type="button">+ Inicio subcontrata</button>
     <button id="newMilestoneBtn" class="btn btn-primary" type="button">+ Hito constructivo</button>
     <div class="calendar-nav">
@@ -550,6 +549,7 @@
     <button id="warehouseSyncOrdersBtn" class="btn btn-secondary" type="button">Consultar sincronización con Warehouse</button>
     <span id="warehouseSyncOrdersInfo" class="muted" role="status" aria-live="polite">Los pedidos confirmados se envían a Warehouse.</span>
   </div>
+  <div style="display:flex;justify-content:flex-end;align-items:center;gap:12px;flex-wrap:wrap;margin:12px 0"><button id="exportDeliveryPlanBtn" class="btn btn-secondary" type="button">Exportar plan</button><span id="exportDeliveryPlanStatus" role="status" aria-live="polite" class="muted"></span></div>
   <div id="deliveryStatus" class="status hidden"></div>
 
   <div class="planning-calendar-filters"><button type="button" class="btn btn-secondary active" data-planning-filter="ALL">Todo</button><button type="button" class="btn btn-secondary" data-planning-filter="DELIVERIES">Materiales</button><button type="button" class="btn btn-secondary" data-planning-filter="SUBCONTRACTS">Subcontratas</button></div>
@@ -1522,7 +1522,6 @@ window.LEVITEC_CONFIG = {
  <div class="submittal-form-section"><h3>Historial del plano</h3><div id="mechDrawingHistory" class="mech-history"></div></div>
  <div id="mechDrawingFormStatus" class="status hidden"></div><div class="modal-actions mechanical-modal-actions"><button id="mechDrawingCancel" type="button" class="btn btn-secondary">Cancelar</button><button id="mechDrawingSave" type="submit" class="btn btn-primary">Guardar plano</button></div>
  </form></div></div>
-<script src="app.js?v=purchase-multifile-20261117"></script>
-<script src="delivery-export.js?v=1"></script>
+<script src="app.js?v=export-fix-20261214-2"></script>
 </body>
 </html>
